@@ -2114,7 +2114,10 @@ async function action(raw) {
     return;
   }
   if (verb==='menu') return one('.shell')?.classList.toggle('drawer-open');
-  if (verb==='update') return updateWorker?.postMessage('activate-version');
+  if (verb==='update') {
+    if (dialogDirty || writing || syncRunning) return toast('Finish your current changes before updating.');
+    return updateWorker?.postMessage('activate-version');
+  }
   if (verb==='install') return requestInstall();
   if (verb==='logout') {
     const oldSession = session;
@@ -2168,9 +2171,9 @@ function authView(mode,message='') {
     '<form id="auth-form" data-mode="'+mode+'">'+inputs+
     '<p class="form-error" id="auth-error" role="alert" '+(message?'':'hidden')+'>'+html(message)+'</p>'+
     '<button class="primary" type="submit">'+primary+'</button></form>'+
-    (signedOut&&!recovering?'<button class="secondary" type="button" data-go="accountSignup">Create account</button>'+
-      '<button class="text-button" type="button" id="forgot-password">Forgot password?</button>':'')+
+    (signedOut&&!recovering?'<button class="text-button" type="button" id="forgot-password">Forgot password?</button>':'')+
     (recovering || mode==='resetPassword'?'<button class="text-button" type="button" data-go="accountLogin">Back to login</button>':'')+
+    (!isStandaloneApp()?'<button class="secondary" type="button" data-go="install">Install app</button>':'')+
     '</div></section></main>';
 
 }
@@ -2395,11 +2398,6 @@ document.addEventListener('click',event=>{
   }
   if (target.dataset.go==='deviceUnlock') {void useDeviceUnlock(target);return;}
   if (target.dataset.go==='dialogClose') return closeDialog();
-  if (target.dataset.go==='accountSignup') {
-    authEmail=one('[name=email]')?.value ?? authEmail;
-    signupMode=true;resetPasswordMode=true;emailRequested=false;
-    authView('signin');return;
-  }
   if (target.dataset.go==='accountLogin') {void initialize();return;}
   if (!workspace || !key) return;
   void action(target.dataset.go).catch(error=>toast(errorText(error)));
@@ -2476,8 +2474,12 @@ window.addEventListener('beforeunload',event=>{if(dialogDirty||writing){event.pr
 window.addEventListener('online',()=>{statusView();void sync(true);});
 window.addEventListener('offline',statusView);
 document.addEventListener('visibilitychange',()=>{if (!document.hidden && navigator.onLine) void sync(true);});
+function isStandaloneApp() {
+  return matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+}
+
 async function requestInstall() {
-  if (matchMedia('(display-mode: standalone)').matches || navigator.standalone) {
+  if (isStandaloneApp()) {
     return toast('The app is already installed on this device.');
   }
   const prompt=installPrompt;
@@ -2487,11 +2489,17 @@ async function requestInstall() {
     return;
   }
   showDialog('Install '+appName,
-    '<p>On your laptop, use the install icon in Chrome’s address bar or choose <strong>Install page as app</strong> from the menu.</p>'+
-    '<p>On Android, open this page directly in Chrome and choose <strong>Add to Home screen</strong> or <strong>Install app</strong> from the ⋮ menu.</p>');
+    '<p><strong>Android:</strong> Open this page directly in Chrome. Tap ⋮, then <strong>Add to Home screen</strong> or <strong>Install app</strong>.</p>'+
+    '<p><strong>iPhone:</strong> Open this page in Safari. Tap Share, then <strong>Add to Home Screen</strong>. Turn on <strong>Open as Web App</strong> if shown, then tap Add.</p>'+
+    '<p><strong>Computer:</strong> Use the install icon in Chrome’s address bar, or choose <strong>Install page as app</strong> from the menu.</p>');
 }
 
 window.addEventListener('beforeinstallprompt',event=>{event.preventDefault();installPrompt=event;});
+window.addEventListener('appinstalled',()=>{
+  installPrompt=null;
+  const authInstall=one('.auth-card [data-go="install"]');
+  if (authInstall) authInstall.hidden=true;
+});
 for (const name of ['pointerdown','keydown','touchstart']) window.addEventListener(name,()=>{activityAt=Date.now();},{passive:true});
 document.addEventListener('keydown',event=>{
   if ((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'&&workspace) {
@@ -2520,7 +2528,14 @@ setInterval(()=>{
 },1000);
 if ('serviceWorker' in navigator) {
   const hadController=Boolean(navigator.serviceWorker.controller);
-  navigator.serviceWorker.addEventListener('controllerchange',()=>{if(hadController) location.reload();});
+  navigator.serviceWorker.addEventListener('controllerchange',()=>{
+    if (!hadController) return;
+    if (dialogDirty || writing || syncRunning) {
+      toast('Update ready. Finish your changes, then reload Asaas.');
+      return;
+    }
+    location.reload();
+  });
   navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).then(registration=>{
     if (registration.waiting) {updateWorker=registration.waiting;statusView();}
     void registration.update().catch(()=>{});

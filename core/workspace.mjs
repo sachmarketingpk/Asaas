@@ -4,8 +4,16 @@ import {mergeFields} from './sync.mjs';
 
 export const stages = ['New', 'Contacted', 'Follow-up', 'Negotiation', 'Won', 'Lost'];
 export const modules = {
-  leads: {name:'Leads', fields:{name:'Name',phone:'Phone',email:'Email',source:'Source',budget:'Budget',
-    interest:'Interest',assigned:'Assigned agent',stage:'Stage',notes:'Notes',cnic:'CNIC'}},
+  officePayments:{name:'Office Payment Forecast',fields:{name:'Payment',due:'Due date',amount:'Expected amount',status:'Status',notes:'Payee / reference'}},
+  dealFiles:{name:'Signed Deal Documents',fields:{name:'Document title',booking:'Booking',category:'Checklist item',attachment:'Signed copy / evidence',notes:'Notes'}},
+  verifiedMaps:{name:'Verified Plot Maps',fields:{name:'Map title',project:'Society / project',attachment:'Map file',notes:'Source and revision'}},
+  campaigns:{name:'Campaigns',fields:{name:'Campaign name',source:'Channel',notes:'Notes'}},
+  campaignSpend:{name:'Campaign Spend',fields:{name:'Spend reference',campaign:'Campaign',due:'Spend date',amount:'Spend',notes:'Notes'}},
+  salesVisits:{name:'Sales Visits',fields:{name:'Visit title',lead:'Lead',client:'Client',item:'Plot',due:'Visit date',status:'Visit status',notes:'Notes'}},
+  homeExpenses:{name:'Home Expenses',fields:{name:'Expense',due:'Date',category:'Category',amount:'Amount',notes:'Notes'}},
+  enquiries:{name:'Online Enquiries',fields:{name:'Name',phone:'Phone',email:'Email',source:'Source',assigned:'Assigned agent',status:'Status',notes:'Message / history'}},
+  leads: {name:'Leads', fields:{name:'Name',phone:'Phone',email:'Email',source:'Source',campaign:'Campaign',budget:'Budget',
+    interest:'Interest',desiredSize:'Plot size',desiredSociety:'Society / project',desiredBlock:'Block / location',assigned:'Assigned agent',stage:'Stage',notes:'Notes',cnic:'CNIC'}},
   clients:{name:'Clients',fields:{name:'Name',phone:'Phone',email:'Email',address:'Address',notes:'Notes',cnic:'CNIC'}},
   inventory:{name:'Inventory',fields:{name:'Plot / item',category:'Category',size:'Size',price:'Price',
     location:'Location',project:'Project',status:'Status',description:'Description',dealer:'Dealer',quantity:'Quantity',reorder:'Reorder level',cover:'Cover image'}},
@@ -13,10 +21,10 @@ export const modules = {
   followups:{name:'Follow-ups',fields:{name:'Subject',lead:'Lead',assigned:'Assigned agent',due:'Due date',status:'Status',notes:'Notes'}},
   tasks:{name:'Tasks',fields:{name:'Task',assigned:'Assignee',due:'Due date',status:'Status',notes:'Notes'}},
   suppliers:{name:'Suppliers',fields:{name:'Name',phone:'Phone',email:'Email',area:'Area',notes:'Notes'}},
-  documents:{name:'Documents',fields:{name:'Name',client:'Client',item:'Item',attachment:'File',notes:'Notes'}},
+  documents:{name:'Documents',fields:{name:'Name',client:'Client',item:'Item',attachment:'File',portalVisibility:'Buyer access',notes:'Notes'}},
   templates:{name:'Templates',fields:{name:'Template name',body:'Template body'}},
   staff:{name:'Staff',fields:{name:'Name',email:'Email',phone:'Phone',salary:'Monthly salary',notes:'Notes'}},
-  attendance:{name:'Attendance',fields:{name:'Entry',employee:'Staff',due:'Date',status:'Status',notes:'Notes'}},
+  attendance:{name:'Attendance',fields:{name:'Entry',employee:'Staff',due:'Date',status:'Status',shift:'Shift',checkIn:'Check-in',checkOut:'Check-out',overtime:'Approved overtime (minutes)',notes:'Notes'}},
   budgets:{name:'Budgets',fields:{name:'Budget',account:'Account',due:'Period start',amount:'Amount'}},
   tickets:{name:'Support',fields:{name:'Subject',notes:'Message',status:'Status'}},
   booking:{name:'Bookings'}, payments:{name:'Receipts'}, commissions:{name:'Commissions'},
@@ -25,6 +33,90 @@ export const modules = {
   payroll:{name:'Salary & advances'}, reportViews:{name:'Saved reports'}, approvals:{name:'Approvals'},
   billing:{name:'Subscription'}, members:{name:'Users'}, audit:{name:'Activity log'},
 };
+
+export function matchingPlots(rows, {budget, size, society, block}, now=Date.now()) {
+  const normalize = value => String(value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const maxPrice = normalize(budget);
+  const sizeKey = value => normalize(value).replace(/\s+/g, '');
+  const desiredSize = sizeKey(size);
+  const desiredSociety = normalize(society);
+  const desiredBlock = normalize(block);
+  return rows.filter(row => !activePlotHold(row,now)).filter(({deletedAt, values}) => !deletedAt && values.status === 'Available' &&
+    (!maxPrice || (normalize(values.price) && Number(values.price) <= Number(maxPrice))) &&
+    (!desiredSize || sizeKey(values.size) === desiredSize) &&
+    (!desiredSociety || normalize(values.project).includes(desiredSociety)) &&
+    (!desiredBlock || normalize(values.location).includes(desiredBlock)));
+}
+
+export function attendanceByShift(records) {
+  const unique=new Map();
+  for (const row of records) {
+    const {employee,due,shift}=row.values;
+    if (row.deletedAt || !employee || !due) continue;
+    const key=JSON.stringify([employee,due,String(shift ?? '').trim().toLowerCase()]);
+    const earlier=unique.get(key);
+    if (!earlier || (row.updatedAt ?? 0)>=(earlier.updatedAt ?? 0)) unique.set(key,row);
+  }
+  return [...unique.values()];
+}
+
+export function monthlyPayroll(staff, attendance, payments, month) {
+  const rows=new Map(staff.filter(row=>!row.deletedAt).map(({id,values})=>[id,{
+    id,name:values.name,salary:values.salary,Present:0,Late:0,Absent:0,Leave:0,
+    overtime:0,salaryPaid:0,commission:0,advances:0,recovered:0,advanceBalance:0
+  }]));
+  for (const entry of attendanceByShift(attendance)) {
+    const v=entry.values;
+    const totals=rows.get(v.employee);
+    if (!totals || entry.deletedAt || v.due?.slice(0,7)!==month) continue;
+    if (['Present','Late','Absent','Leave'].includes(v.status)) totals[v.status]++;
+    const minutes=Number(v.overtime);
+    if (Number.isInteger(minutes) && minutes>0 && minutes<=1440) totals.overtime+=minutes;
+  }
+  const columns={Commission:'commission',Advance:'advances',Recovery:'recovered'};
+  for (const entry of payments) {
+    const totals=rows.get(entry.employee);
+    if (!totals || !entry.date || !Number.isSafeInteger(entry.amount)) continue;
+    const period=entry.date.slice(0,7);
+    if (period<=month && entry.kind==='Advance') totals.advanceBalance+=entry.amount;
+    if (period<=month && entry.kind==='Recovery') totals.advanceBalance-=entry.amount;
+    if (entry.kind==='Salary') {
+      const deduction=entry.deduction ?? 0;
+      if (period<=month) totals.advanceBalance-=deduction;
+      if (period===month) {
+        totals.salaryPaid+=entry.amount-deduction;
+        totals.recovered+=deduction;
+      }
+    }
+    if (period===month && Object.hasOwn(columns,entry.kind)) totals[columns[entry.kind]]+=entry.amount;
+  }
+  return [...rows.values()];
+}
+
+export function leadSourceReport(leads, enquiries, from, to) {
+  const date=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Karachi',year:'numeric',month:'2-digit',day:'2-digit'});
+  const inRange=day=>day && (!from || day>=from) && (!to || day<=to);
+  const rows=new Map();
+  for (const [records,isLead] of [[leads,true],[enquiries,false]]) {
+    for (const row of records) {
+      if (row.deletedAt || !Number.isFinite(row.createdAt)) continue;
+      const parts=Object.fromEntries(date.formatToParts(row.createdAt).map(({type,value})=>[type,value]));
+      if (!inRange([parts.year,parts.month,parts.day].join('-'))) continue;
+      const source=String(row.values.source ?? '').trim() || 'Unspecified';
+      const key=source.toLowerCase();
+      if (!rows.has(key)) rows.set(key,{source,leads:[],enquiries:[],won:0,transferred:0});
+      const totals=rows.get(key);
+      if (isLead) {
+        totals.leads.push(row);
+        if (row.values.stage==='Won') totals.won++;
+      } else {
+        totals.enquiries.push(row);
+        if (row.conversion) totals.transferred++;
+      }
+    }
+  }
+  return [...rows.values()].sort((a,b)=>b.leads.length-a.leads.length || a.source.localeCompare(b.source));
+}
 
 const finance = new Set(['accounts','vouchers','budgets','commissions','audit','members','expenses','purchases','payroll','approvals']);
 const advancedModules = new Set(['booking','payments','commissions','accounts','vouchers','finance','expenses',
@@ -35,8 +127,8 @@ export function planAllows(plan,section) {
 }
 
 const managerOnly = new Set(['staff','attendance','alerts','billing']);
-const agentView = new Set(['inventory','leads','clients','booking','payments','followups','tasks','documents','tickets']);
-const agentWrite = new Set(['leads','clients','booking','followups','tasks','documents','tickets']);
+const agentView = new Set(['salesVisits', 'enquiries', 'inventory','leads','clients','booking','payments','followups','tasks','documents','tickets']);
+const agentWrite = new Set(['salesVisits', 'enquiries', 'leads','clients','booking','followups','tasks','documents','tickets']);
 const defaults = [
   ['cash','Cash','Asset'], ['bank','Bank','Asset'], ['jazzcash','JazzCash','Asset'],
   ['easypaisa','Easypaisa','Asset'], ['ar','Client receivables','Asset'],
@@ -50,6 +142,16 @@ const defaults = [
 
 export function permitted(actor, section, action) {
   if (!actor || actor.disabled) return false;
+  if (section==='officePayments') return ['Owner','Admin'].includes(actor.role) || (actor.role==='Accountant' && action==='view');
+  if (section==='dealFiles') return !['Client','Dealer'].includes(actor.role) &&
+    (['Owner','Admin'].includes(actor.role) || (['Manager','Accountant','Sales Agent'].includes(actor.role) && action==='view'));
+  if (section==='verifiedMaps') return ['Owner','Admin'].includes(actor.role) ||
+    (action==='view' && ['Manager','Accountant','Sales Agent','Viewer'].includes(actor.role));
+  if (section === 'campaigns') return ['Owner','Admin','Manager','Accountant','Sales Agent'].includes(actor.role) &&
+    (action === 'view' || ['Owner','Admin'].includes(actor.role));
+  if (section === 'campaignSpend') return ['Owner','Admin'].includes(actor.role) || (actor.role==='Accountant' && action==='view');
+  if (section === 'salesVisits' && ['Client','Dealer'].includes(actor.role)) return false;
+  if (section === 'homeExpenses') return actor.role === 'Owner';
   if (actor.role === 'Owner' || actor.role === 'Admin') return true;
   if (section==='approvals'&&actor.role==='Sales Agent') return action==='view';
   if (action === 'export') {
@@ -98,8 +200,14 @@ function getOwn(actor, record) {
 }
 
 function visible(actor, section, record, state) {
+  if (section==='dealFiles') {
+    const booking=state.bookings.find(row=>row.id===record.values.booking);
+    return Boolean(booking && visible(actor,'booking',booking,state));
+  }
+  if (section==='salesVisits' && actor.role==='Sales Agent') return record.createdBy===actor.id;
+  if (section === 'audit' && record.section === 'homeExpenses') return actor.role === 'Owner';
   if (actor.role==='Sales Agent'&&section==='approvals') return record.requestedBy===actor.id;
-  if (actor.role === 'Sales Agent' && ['leads','clients','booking','payments','followups','tasks','documents','tickets'].includes(section)) {
+  if (actor.role === 'Sales Agent' && ['enquiries','leads','clients','booking','payments','followups','tasks','documents','tickets'].includes(section)) {
     if (section === 'payments') return state.bookings.some(booking => booking.id === record.booking && getOwn(actor, booking));
     return getOwn(actor, record);
   }
@@ -152,6 +260,43 @@ export function workspaceView(state, actor) {
     if(planAllows(state.subscription.plan,'alerts')) copy.mail = state.mail ?? [];
     copy.settings = state.settings;
   }
+  if (permitted(actor,'vouchers','view')) {
+    copy.bankStatement=state.bankStatement ?? [];
+    copy.dailyReviews=state.dailyReviews ?? [];
+  }
+  if (actor.role==='Accountant' && planAllows(state.subscription.plan,'payroll')) {
+    copy.payrollReview={
+      staff:(state.collections.staff ?? []).filter(row=>!row.deletedAt).map(row=>({
+        id:row.id,values:{name:row.values.name,salary:row.values.salary}
+      })),
+      attendance:(state.collections.attendance ?? []).filter(row=>!row.deletedAt).map(row=>({
+        updatedAt:row.updatedAt,values:{employee:row.values.employee,due:row.values.due,shift:row.values.shift,status:row.values.status,overtime:row.values.overtime}
+      }))
+    };
+  }
+  if (copy.collections.leads && copy.collections.inventory && planAllows(state.subscription.plan,'alerts')) {
+    const leads=new Set(copy.collections.leads.filter(row=>!row.deletedAt).map(row=>row.id));
+    const plots=new Set(copy.collections.inventory.filter(row=>!row.deletedAt).map(row=>row.id));
+    copy.plotMatchAlerts=(state.mail ?? []).filter(row=>row.to===actor.email && row.id.startsWith('plot-match:'))
+      .slice(-100).reverse().flatMap(row=>{
+        const [,leadId,plotId]=row.id.split(':');
+        return leads.has(leadId) && plots.has(plotId)
+          ? [{id:row.id,leadId,plotId,at:row.at,status:row.status}] : [];
+      });
+  }
+  if (actor.role==='Dealer') {
+    copy.bookings=copy.bookings.map(({campaignId,salesVisitId,salesVisitDay,...row})=>row);
+  }
+  if (actor.role==='Client' && actor.clientId) {
+    copy.bookings=copy.bookings.map(row=>{
+      const {id,client,item,net,paid,token,schedule,date,cancelledAt,lateFees}=row;
+      return {id,client,item,net,paid,token,schedule,date,cancelledAt,lateFees};
+    });
+    copy.collections.documents=(state.collections.documents ?? []).filter(row=>!row.deletedAt &&
+      row.values.client===actor.clientId && row.values.portalVisibility==='Shared' && row.values.attachment)
+      .map(row=>({id:row.id,values:{name:row.values.name,attachment:row.values.attachment}}));
+    copy.visitRequests=(state.visitRequests ?? []).filter(row=>row.clientId===actor.clientId);
+  } else if (privileged(actor)) copy.visitRequests=state.visitRequests ?? [];
   return copy;
 }
 
@@ -177,6 +322,17 @@ function recordCommand(state, actor, cmd, now) {
     throw new Error('Record permission denied');
   }
   if (cmd.type === 'delete' || cmd.type === 'restore') {
+    if (cmd.section==='salesVisits' && cmd.type==='delete' &&
+        state.bookings.some(booking=>booking.salesVisitId===cmd.recordId)) {
+      throw new Error('This visit is linked to a booking');
+    }
+    if (cmd.section==='campaigns' && cmd.type==='delete' && (
+        (state.collections.leads || []).some(row=>!row.deletedAt && row.values.campaign===cmd.recordId) ||
+        (state.collections.campaignSpend || []).some(row=>!row.deletedAt && row.values.campaign===cmd.recordId) ||
+        state.bookings.some(row=>row.campaignId===cmd.recordId))) {
+      throw new Error('This campaign has linked records');
+    }
+    if (cmd.section==='inventory' && activePlotHold(before,now)) throw new Error('Release the active plot hold first');
     if (!before || Boolean(before.deletedAt) !== (cmd.type === 'restore')) throw new Error('Record not found');
     if (cmd.type === 'restore' && now - before.deletedAt > 30 * 86400000) throw new Error('Restore period expired');
     if (state.bookings.some(booking => !booking.cancelledAt && (booking.item === before.id || booking.client === before.id))) {
@@ -203,10 +359,59 @@ function recordCommand(state, actor, cmd, now) {
     if (key==='rate'&&value&&(!/^\d+(\.\d{1,2})?$/.test(value)||Number(value)>100)) throw new Error('Invalid commission rate');
 
   }
+  if (['campaignSpend','salesVisits','leads'].includes(cmd.section)) {
+    const values = {...before?.values,...patch};
+    if (['campaignSpend','leads'].includes(cmd.section) && values.campaign &&
+        !active(state.collections.campaigns,values.campaign) && patch.campaign !== undefined) {
+      throw new Error('Campaign unavailable');
+    }
+    if (cmd.section==='campaignSpend' && (!active(state.collections.campaigns,values.campaign) ||
+        !reviewDate(values.due) || !(Number(values.amount)>0))) throw new Error('Select a campaign, spend date and positive amount');
+    if (cmd.section==='salesVisits') {
+      const lead = active(state.collections.leads,values.lead);
+      const client = active(state.collections.clients,values.client);
+      if (!lead || !client || !visible(actor,'leads',lead,state) || !visible(actor,'clients',client,state) ||
+          !active(state.collections.inventory,values.item) || !reviewDate(values.due) ||
+          !['Planned','Completed','Cancelled'].includes(values.status)) {
+        throw new Error('Select an accessible lead, client, plot, visit date and status');
+      }
+      if (values.status==='Completed' && values.due>new Date(now+5*3600000).toISOString().slice(0,10)) {
+        throw new Error('A future visit cannot be completed');
+      }
+      if (before && state.bookings.some(booking=>booking.salesVisitId===before.id) &&
+          ['lead','client','item','due','status'].some(key=>values[key]!==before.values[key])) {
+        throw new Error('A linked booking locks the visit details');
+      }
+    }
+  }
+  if (['officePayments','dealFiles','verifiedMaps'].includes(cmd.section)) {
+    const values={...before?.values,...patch};
+    if (cmd.section==='officePayments' && (!reviewDate(values.due) || !(Number(values.amount)>0) ||
+        !['Planned','Paid','Cancelled'].includes(values.status))) {
+      throw new Error('Enter a due date, positive amount and payment status');
+    }
+    if (cmd.section==='dealFiles') {
+      const booking=state.bookings.find(row=>row.id===values.booking && !row.cancelledAt);
+      if (!booking || !visible(actor,'booking',booking,state) || !values.attachment ||
+          !['Signed agreement','Buyer identification','Payment evidence'].includes(values.category)) {
+        throw new Error('Select an accessible booking, document type and file');
+      }
+    }
+    if (cmd.section==='verifiedMaps' && (!values.project || !values.attachment || !values.notes)) {
+      throw new Error('Enter the project, map source and map file');
+    }
+  }
+  if (cmd.section === 'homeExpenses') {
+    const values = {...before?.values,...patch};
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(values.due || '') || !(Number(values.amount) > 0)) {
+      throw new Error('Enter the expense date and a positive amount');
+    }
+  }
   if (cmd.section === 'inventory') {
     if (!before && patch.status===undefined) patch.status='Available';
     if (patch.status!==undefined&&!['Available','On Hold','Booked','Sold'].includes(patch.status)) throw new Error('Invalid inventory status');
     const current = before?.values.status;
+    if (patch.status!==undefined && patch.status!==current && activePlotHold(before,now)) throw new Error('Release the active plot hold first');
     if ((['Booked','Sold'].includes(patch.status) && patch.status !== current) ||
         (['Booked','Sold'].includes(current) && patch.status !== undefined && patch.status !== current)) {
       throw new Error('Bookings control this inventory status');
@@ -226,10 +431,43 @@ function recordCommand(state, actor, cmd, now) {
     }
   }
 
+  if (cmd.section === 'enquiries' && patch.status &&
+      !['New','Replied','Waiting','Closed'].includes(patch.status)) {
+    throw new Error('Invalid enquiry status');
+  }
+  if (cmd.section === 'attendance') {
+    for (const key of ['checkIn','checkOut']) {
+      if (patch[key] && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(patch[key])) throw new Error('Enter a valid attendance time');
+    }
+    if (patch.overtime && (!/^\d{1,4}$/.test(patch.overtime) || Number(patch.overtime)>1440)) {
+      throw new Error('Enter overtime in minutes from 0 to 1440');
+    }
+  }
+  if (cmd.section==='documents') {
+    if (patch.portalVisibility!==undefined && !['','Private','Shared'].includes(patch.portalVisibility)) {
+      throw new Error('Choose document access');
+    }
+    if ((patch.portalVisibility==='Shared' || before?.values.portalVisibility==='Shared') && !privileged(actor)) {
+      throw new Error('Only an office admin can change a buyer-shared document');
+    }
+    const values={...before?.values,...patch};
+    if (values.portalVisibility==='Shared' && (!values.attachment || !active(state.collections.clients,values.client))) {
+      throw new Error('Choose a buyer and attach the file before sharing');
+    }
+  }
   const draft = before ?? {id:cmd.recordId,companyId:state.companyId,version:0,values:{},
     fieldClocks:{},createdAt:now,updatedAt:0,createdBy:actor.id,deletedAt:null};
   const result = mergeFields(draft,{id:cmd.id,recordId:cmd.recordId,companyId:state.companyId,
     baseVersion:cmd.baseVersion,at:Math.min(cmd.at,now),deviceId:cmd.deviceId,patch},fields);
+  if (cmd.section==='attendance') {
+    const values=result.record.values;
+    const shift=String(values.shift ?? '').trim().toLowerCase();
+    if (values.employee && values.due && rows.some(row=>row.id!==cmd.recordId && !row.deletedAt &&
+        row.values.employee===values.employee && row.values.due===values.due &&
+        String(row.values.shift ?? '').trim().toLowerCase()===shift)) {
+      throw new Error('Attendance already exists for this employee, date and shift');
+    }
+  }
   if (index === -1) rows.push(result.record);
   else rows[index] = result.record;
   if (result.conflict) state.conflicts.push(result.conflict);
@@ -270,6 +508,114 @@ function commissionRefresh(state, booking) {
   }
 }
 
+export function closingBalances(state, day) {
+  const balances = new Map(['cash','bank','jazzcash','easypaisa'].map(id=>[id,{opening:0,in:0,out:0}]));
+  for (const {payload} of state.vouchers) {
+    if (!payload || payload.date>day) continue;
+    for (const line of payload.lines) {
+      const row=balances.get(line.accountId);
+      if (!row) continue;
+      if (payload.date<day) row.opening+=line.debit-line.credit;
+      else {row.in+=line.debit;row.out+=line.credit;}
+    }
+  }
+  return [...balances].map(([id,row])=>({id,...row,expected:row.opening+row.in-row.out}));
+}
+
+function financeReview(state,actor,cmd,now) {
+  if (!privileged(actor) && actor.role!=='Accountant') throw new Error('Finance review permission denied');
+  if (cmd.type==='importBank') {
+    if (!Array.isArray(cmd.rows) || !cmd.rows.length || cmd.rows.length>100) throw new Error('Enter 1 to 100 statement rows');
+    const rows=state.bankStatement ??= [];
+    const refs=new Set(rows.map(row=>row.ref.toLowerCase()));
+    cmd.rows.forEach((input,index)=>{
+      const ref=typeof input?.ref==='string' ? input.ref.trim() : '';
+      if (!ref || ref.length>100 || !reviewDate(input.date) || !Number.isSafeInteger(input.amount) || input.amount<=0) {
+        throw new Error('Invalid bank credit on row '+(index+1));
+      }
+      if (refs.has(ref.toLowerCase())) throw new Error('Duplicate bank reference: '+ref);
+      refs.add(ref.toLowerCase());
+      rows.push({id:cmd.id+':'+index,ref,date:input.date,amount:input.amount,createdBy:actor.id});
+    });
+    log(state,actor,now,'import','bankStatement',null,{count:cmd.rows.length});
+    return;
+  }
+  if (cmd.type==='matchBank') {
+    const rows=state.bankStatement ?? [];
+    const row=rows.find(item=>item.id===cmd.statementId);
+    const payment=state.payments.find(item=>item.id===cmd.paymentId);
+    const booking=payment && state.bookings.find(item=>item.id===payment.booking);
+    if (!row || row.paymentId || !payment || payment.account!=='bank' || payment.amount!==row.amount ||
+        !booking || booking.cancelledAt || rows.some(item=>item.paymentId===payment.id)) {
+      throw new Error('Select an unmatched bank receipt with the same amount');
+    }
+    const before={...row};
+    Object.assign(row,{paymentId:payment.id,matchedBy:actor.id,matchedAt:now});
+    log(state,actor,now,'match','bankStatement',before,row);
+    return;
+  }
+  if (!reviewDate(cmd.day)) throw new Error('Choose a valid closing date');
+  const history=state.dailyReviews ??= [];
+  const last=history.filter(item=>item.day===cmd.day).at(-1);
+  if (cmd.type==='submitClose') {
+    if (last && last.status!=='Returned') throw new Error('Closing already submitted');
+    const accounts=closingBalances(state,cmd.day).map(row=>{
+      const counted=cmd.counted?.[row.id];
+      if (!Number.isSafeInteger(counted) || counted<0) throw new Error('Enter each counted account balance');
+      return {...row,counted,difference:counted-row.expected};
+    });
+    const row={id:cmd.id,day:cmd.day,accounts,status:'Pending',createdBy:actor.id,createdAt:now};
+    history.push(row);
+    log(state,actor,now,'submit','dailyReviews',null,row);
+    return;
+  }
+  if (!privileged(actor) || !last || last.id!==cmd.reviewId || last.status!=='Pending' ||
+      !['Approved','Returned'].includes(cmd.decision)) throw new Error('Closing decision unavailable');
+  const note=typeof cmd.note==='string' ? cmd.note.trim() : '';
+  if (note.length>500 || (cmd.decision==='Returned' && !note)) throw new Error('Enter a reason of up to 500 characters');
+  if (cmd.decision==='Approved' && closingBalances(state,cmd.day).some((row,index)=>
+      ['opening','in','out'].some(key=>row[key]!==last.accounts[index][key]))) {
+    throw new Error('Journal changed after submission. Return this closing for a fresh count.');
+  }
+  const before={...last};
+  Object.assign(last,{status:cmd.decision,note,decidedBy:actor.id,decidedAt:now});
+  log(state,actor,now,'decision','dailyReviews',before,last);
+}
+
+function reviewDate(value) {
+  if (typeof value!=='string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date=new Date(value+'T00:00:00Z');
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0,10)===value;
+}
+
+function activePlotHold(item, now) {
+  return item?.plotHold?.expiresAt > now ? item.plotHold : null;
+}
+
+function plotHoldAction(state, actor, cmd, now) {
+  if (!Number.isFinite(cmd.at) || Math.abs(now-cmd.at)>120000) {
+    throw new Error('The hold request expired. Check the device clock and try again online');
+  }
+  if (!permitted(actor,'booking','add') || !permitted(actor,'inventory','view')) {
+    throw new Error('Plot hold permission denied');
+  }
+  const rows=state.collections.inventory ?? [];
+  const index=rows.findIndex(row=>row.id===cmd.item && !row.deletedAt);
+  const item=rows[index];
+  if (!item || item.values.status!=='Available') throw new Error('Plot is unavailable');
+  const hold=activePlotHold(item,now);
+  if (cmd.type==='releasePlot') {
+    if (!hold || hold.id!==cmd.holdId) throw new Error('This hold is no longer active');
+    if (hold.actorId!==actor.id && !privileged(actor)) throw new Error('Only the agent or office admin can release this hold');
+    rows[index]={...item,plotHold:null};
+  } else {
+    if (hold) throw new Error('The plot already has an active hold');
+    if (![15,30,60].includes(cmd.minutes)) throw new Error('Choose a 15, 30 or 60 minute hold');
+    rows[index]={...item,plotHold:{id:cmd.id,actorId:actor.id,expiresAt:now+cmd.minutes*60000}};
+  }
+  log(state,actor,now,cmd.type,'inventory',item,rows[index]);
+}
+
 function book(state,actor,cmd,now,discountApproved=false) {
   if (!permitted(actor,'booking','add')) throw new Error('Booking permission denied');
   const item = active(state.collections.inventory,cmd.item);
@@ -277,6 +623,19 @@ function book(state,actor,cmd,now,discountApproved=false) {
   if (!item || !client || !visible(actor,'clients',client,state) || item.values.status !== 'Available') {
     throw new Error('Select an available item and an accessible client');
   }
+  const hold=activePlotHold(item,now);
+  if (hold && hold.actorId!==(discountApproved && cmd.requestedBy ? cmd.requestedBy : actor.id)) {
+    throw new Error('Another agent has an active hold on this plot');
+  }
+  const salesVisit = cmd.salesVisit ? active(state.collections.salesVisits,cmd.salesVisit) : null;
+  if (cmd.salesVisit && (!salesVisit || !permitted(actor,'salesVisits','view') ||
+      !visible(actor,'salesVisits',salesVisit,state) || salesVisit.values.status!=='Completed' ||
+      salesVisit.values.client!==cmd.client || salesVisit.values.item!==cmd.item ||
+      !reviewDate(cmd.date) || cmd.date<salesVisit.values.due ||
+      state.bookings.some(row=>!row.cancelledAt && row.salesVisitId===salesVisit.id))) {
+    throw new Error('Select an unused completed visit for this buyer and plot before the booking date');
+  }
+  const visitLead = salesVisit ? active(state.collections.leads,salesVisit.values.lead) : null;
   const price = numeric(cmd.price,'Sale price');
   const discount = numeric(cmd.discount,'Discount');
   const threshold = state.settings.discountThreshold ?? 10;
@@ -295,7 +654,9 @@ function book(state,actor,cmd,now,discountApproved=false) {
   const dealer = dealerId ? active(state.collections.dealers,dealerId) : null;
   if (dealerId && !dealer) throw new Error('Dealer does not exist');
   const schedule = net === token ? [] : createSchedule(net - token,cmd.count,cmd.firstDue,cmd.frequency);
-  const booking = {id:cmd.id,client:cmd.client,item:cmd.item,price,discount,net,token,paid:token,
+  const booking = {...(salesVisit ? {salesVisitId:salesVisit.id, salesVisitDay:salesVisit.values.due,
+      campaignId:visitLead?.values.campaign || ''} : {}),
+    id:cmd.id,client:cmd.client,item:cmd.item,price,discount,net,token,paid:token,
     dealer:dealer?.id ?? '',schedule,date:cmd.date,createdAt:now,createdBy:actor.id,cancelledAt:null};
   const rule = state.settings.commissionRule;
   if (dealer) {
@@ -310,6 +671,7 @@ function book(state,actor,cmd,now,discountApproved=false) {
     ledger(state,actor,cmd,now,'Receipt',twoLines(cmd.cash,'ar',token),':token');
     state.payments.push({id:cmd.id + ':token',booking:cmd.id,amount:token,date:cmd.date,account:cmd.cash});
   }
+  delete item.plotHold;
   setItemStatus(state,item,token === net ? 'Sold' : 'Booked',cmd,now);
   state.bookings.push(booking);
   commissionRefresh(state,booking);
@@ -375,6 +737,12 @@ function transfer(state,actor,cmd,now) {
   if (!booking||!client||booking.client===client.id) throw new Error('Select a different client and an active booking');
   const before={...booking};
   booking.client=client.id;
+  for (const file of state.collections.dealFiles ?? []) {
+    if (file.deletedAt || file.values.booking!==booking.id) continue;
+    file.version++;
+    file.updatedAt=now;
+    file.officeReview=null;
+  }
   log(state,actor,now,'transfer','booking',before,booking);
 }
 
@@ -450,21 +818,78 @@ function purchaseAction(state,actor,cmd,now) {
   log(state,actor,now,cmd.type,'purchases',before,purchase);
 }
 
-function payrollAction(state,actor,cmd,now) {
-  if(!privileged(actor)||!active(state.collections.staff,cmd.employee)) throw new Error('Staff payment unavailable');
-  const amount=numeric(cmd.amount,'Staff payment');
-  if(!amount||!['Salary','Advance','Recovery','Commission'].includes(cmd.kind)) throw new Error('Invalid staff payment');
-  checkCash(cmd.cash);
-  const lines=cmd.kind==='Recovery'?twoLines(cmd.cash,'staffAdvance',amount):
-    twoLines(cmd.kind==='Advance'?'staffAdvance':cmd.kind==='Commission'?'commExp':'salaryExpense',cmd.cash,amount);
-  if(cmd.kind==='Recovery'){
-    const due=(state.payroll??[]).filter(row=>row.employee===cmd.employee).reduce((sum,row)=>
-      sum+(row.kind==='Advance'?row.amount:row.kind==='Recovery'?-row.amount:0),0);
-    if(amount>due) throw new Error('Recovery exceeds outstanding staff advances');
+function reviewOfficeRecord(state,actor,cmd,now) {
+  if (!privileged(actor) || !['dealFiles','verifiedMaps'].includes(cmd.section)) throw new Error('Review permission denied');
+  const record=active(state.collections[cmd.section],cmd.recordId);
+  if (!record || record.version!==cmd.baseVersion || !record.values.attachment) {
+    throw new Error('The file changed. Open the latest version and review it again');
   }
-  ledger(state,actor,cmd,now,cmd.kind==='Recovery'?'Receipt':'Payment',lines);
-  const row={id:cmd.id,employee:cmd.employee,kind:cmd.kind,amount,date:cmd.date,cash:cmd.cash};
-  (state.payroll??=[]).push(row);
+  const before={...record};
+  record.version++;
+  record.updatedAt=now;
+  record.officeReview=cmd.approved===true ? {actorId:actor.id,at:now,version:record.version} : null;
+  log(state,actor,now,'review',cmd.section,before,record);
+}
+function payrollAction(state,actor,cmd,now) {
+  if (!privileged(actor) || !active(state.collections.staff,cmd.employee) || !reviewDate(cmd.date)) {
+    throw new Error('Select a staff member and a valid posting date');
+  }
+  const amount=numeric(cmd.amount,'Staff payment');
+  if (!amount || !['Salary','Advance','Recovery','Commission','Office advance','Office expense settlement','Office cash returned'].includes(cmd.kind)) {
+    throw new Error('Invalid staff payment');
+  }
+  const deduction=numeric(cmd.deduction ?? 0,'Advance deduction');
+  const memo=textField(cmd.memo ?? '','reference').trim();
+  const entries=state.payroll ?? (state.payroll=[]);
+  const issued=entries.find(row=>row.id===cmd.advanceId && row.employee===cmd.employee && row.kind==='Office advance');
+  const officeSettlement=['Office expense settlement','Office cash returned'].includes(cmd.kind);
+  if (officeSettlement) {
+    const remaining=(issued?.amount ?? 0)-entries.filter(row=>row.advanceId===cmd.advanceId)
+      .reduce((sum,row)=>sum+row.amount,0);
+    if (!issued || cmd.date<issued.date || amount>remaining || !memo) {
+      throw new Error('Select an open office advance and enter a valid amount, date and receipt reference');
+    }
+  }
+  if (cmd.kind==='Office advance' && !memo) throw new Error('Enter the purpose of the office advance');
+  if (deduction && (cmd.kind!=='Salary' || deduction>amount)) throw new Error('Deduction exceeds salary');
+  if (cmd.kind==='Recovery' || deduction) {
+    const byDate=new Map([[cmd.date,-(deduction || amount)]]);
+    for (const row of entries) {
+      if (row.employee!==cmd.employee) continue;
+      const change=row.kind==='Advance' ? row.amount : row.kind==='Recovery' ? -row.amount :
+        row.kind==='Salary' ? -(row.deduction ?? 0) : 0;
+      if (change) byDate.set(row.date,(byDate.get(row.date) ?? 0)+change);
+    }
+    let balance=0;
+    for (const date of [...byDate.keys()].sort()) {
+      balance+=byDate.get(date);
+      if (date>=cmd.date && balance<0) {
+        throw new Error('Recovery exceeds outstanding salary advances on the posting date or conflicts with a later recovery');
+      }
+    }
+  }
+  if (cmd.kind!=='Office expense settlement') checkCash(cmd.cash);
+  const creditAccount=['Advance','Office advance'].includes(cmd.kind)?'staffAdvance':
+    cmd.kind==='Commission'?'commExp':'salaryExpense';
+  let lines=twoLines(creditAccount,cmd.cash,amount);
+  let type='Payment';
+  if (['Recovery','Office cash returned'].includes(cmd.kind)) {
+    lines=twoLines(cmd.cash,'staffAdvance',amount);
+    type='Receipt';
+  }
+  if (cmd.kind==='Office expense settlement') {
+    lines=twoLines('expense','staffAdvance',amount);
+    type='Journal';
+  }
+  if (deduction) {
+    lines=[{accountId:'salaryExpense',debit:amount,credit:0},{accountId:'staffAdvance',debit:0,credit:deduction}];
+    if (deduction<amount) lines.push({accountId:cmd.cash,debit:0,credit:amount-deduction});
+    else type='Journal';
+  }
+  ledger(state,actor,cmd,now,type,lines);
+  const row={id:cmd.id,employee:cmd.employee,kind:cmd.kind,amount,date:cmd.date,cash:cmd.kind==='Office expense settlement'?'':cmd.cash,
+    deduction,memo,advanceId:officeSettlement?issued.id:''};
+  entries.push(row);
   log(state,actor,now,'post','payroll',null,row);
 }
 
@@ -512,6 +937,100 @@ const plans = {
 };
 export {plans};
 
+function visitRequestAction(state,actor,cmd,now) {
+  const rows=state.visitRequests ??= [];
+  if (cmd.type==='rescheduleVisit') {
+    const row=rows.find(item=>item.id===cmd.visitId);
+    if (actor.role!=='Client' || !actor.clientId || !row || row.clientId!==actor.clientId ||
+        !['Pending','Confirmed'].includes(row.status) ||
+        !state.bookings.some(item=>item.id===row.booking && item.client===actor.clientId && !item.cancelledAt)) {
+      throw new Error('Visit unavailable');
+    }
+    if (row.day!==cmd.expectedDay || row.status!==cmd.expectedStatus) throw new Error('Visit changed. Refresh and retry');
+    const today=new Date(now+5*3600000).toISOString().slice(0,10);
+    if (!reviewDate(cmd.day) || cmd.day<today) throw new Error('Choose today or a future visit date');
+    const note=typeof cmd.note==='string' ? cmd.note.trim() : '';
+    if (note.length>500) throw new Error('Enter a note of up to 500 characters');
+    if (rows.some(other=>other.id!==row.id && other.booking===row.booking && other.status==='Pending')) {
+      throw new Error('This booking already has a pending visit request');
+    }
+    const before={...row};
+    Object.assign(row,{day:cmd.day,note,status:'Pending',rescheduledAt:now});
+    delete row.decidedAt;
+    log(state,actor,now,'reschedule','visitRequests',before,row);
+    return;
+  }
+  if (cmd.type==='requestVisit') {
+    if (actor.role!=='Client' || !actor.clientId || !active(state.collections.clients,actor.clientId)) {
+      throw new Error('Buyer access required');
+    }
+    const booking=state.bookings.find(row=>row.id===cmd.booking && row.client===actor.clientId && !row.cancelledAt);
+    if (!booking) throw new Error('Booking unavailable');
+    const today=new Date(now+5*3600000).toISOString().slice(0,10);
+    if (!reviewDate(cmd.day) || cmd.day<today) throw new Error('Choose today or a future visit date');
+    const note=typeof cmd.note==='string' ? cmd.note.trim() : '';
+    if (note.length>500) throw new Error('Enter a note of up to 500 characters');
+    if (rows.some(row=>row.booking===booking.id && row.status==='Pending')) throw new Error('This booking already has a pending visit request');
+    const row={id:cmd.id,booking:booking.id,item:booking.item,clientId:actor.clientId,day:cmd.day,note,status:'Pending',createdAt:now};
+    rows.push(row);
+    log(state,actor,now,'request','visitRequests',null,row);
+    return;
+  }
+  if (!privileged(actor)) throw new Error('Visit approval permission denied');
+  const row=rows.find(item=>item.id===cmd.visitId && item.status==='Pending');
+  if (!row || !['Confirmed','Declined'].includes(cmd.status)) throw new Error('Visit decision unavailable');
+  if (cmd.status==='Confirmed' && !state.bookings.some(booking=>booking.id===row.booking &&
+      booking.client===row.clientId && !booking.cancelledAt)) throw new Error('Booking no longer belongs to this buyer');
+  const before={...row};
+  Object.assign(row,{status:cmd.status,decidedAt:now});
+  log(state,actor,now,'decision','visitRequests',before,row);
+}
+
+function addEnquiryMessage(state,actor,cmd,now) {
+  const row=active(state.collections.enquiries,cmd.recordId);
+  if (!row || !permitted(actor,'enquiries','edit') || !visible(actor,'enquiries',row,state)) {
+    throw new Error('Enquiry permission denied');
+  }
+  if (!['Inbound','Outbound','Internal note'].includes(cmd.direction) ||
+      !['WhatsApp','Email','Phone','Website','Other'].includes(cmd.channel)) {
+    throw new Error('Choose a message direction and channel');
+  }
+  const body=typeof cmd.body==='string' ? cmd.body.trim() : '';
+  if (!body || body.length>2000) throw new Error('Enter a message up to 2,000 characters');
+  const messages=row.messages ??= [];
+  const entry={id:cmd.id,direction:cmd.direction,channel:cmd.channel,body,at:now,actorId:actor.id};
+  messages.push(entry);
+  log(state,actor,now,'addMessage','enquiries',null,{enquiryId:row.id,messageId:entry.id,direction:entry.direction});
+}
+
+function convertEnquiry(state, actor, cmd, now) {
+  const enquiry = (state.collections.enquiries ?? []).find(row => row.id === cmd.recordId && !row.deletedAt);
+  if (!enquiry || enquiry.conversion || !permitted(actor,'enquiries','edit') ||
+      !visible(actor,'enquiries',enquiry,state)) throw new Error('Enquiry cannot be converted');
+  if (!['lead','call','client'].includes(cmd.destination)) throw new Error('Choose a destination');
+  const section = cmd.destination === 'client' ? 'clients' : 'leads';
+  const {name,phone,email,source,notes,assigned} = enquiry.values;
+  const patch = {name,phone:phone || '',email:email || '',notes:notes || ''};
+  if (section === 'leads') Object.assign(patch,{source:source || 'Other',assigned:assigned || actor.id});
+  const recordId = cmd.id;
+  const rows = state.collections[section] ?? [];
+  if (rows.some(row=>row.id===recordId)) throw new Error('Conversion record already exists');
+  recordCommand(state,actor,{...cmd,type:'upsert',section,recordId,baseVersion:0,patch},now);
+  const target = state.collections[section].find(row=>row.id===recordId);
+  target.enquiryOrigin = {id:enquiry.id,source:source || 'Other'};
+  if (cmd.destination === 'call') {
+    const followups = state.collections.followups ?? [];
+    if (followups.some(row=>row.id===recordId)) throw new Error('Call task already exists');
+    recordCommand(state,actor,{...cmd,type:'upsert',section:'followups',recordId,baseVersion:0,
+      patch:{name:('Call '+name).slice(0,160),lead:recordId,assigned:assigned || actor.id,due:cmd.date,
+        status:'Pending',notes:'Created from Online Enquiries'}},now);
+  }
+  enquiry.conversion = {section,recordId,date:cmd.date};
+  enquiry.updatedAt = now;
+  enquiry.version++;
+  log(state,actor,now,'convert','enquiries',null,enquiry);
+}
+
 export function applyCommand(previous,actor,cmd,now,track = true) {
   if (!actor || actor.disabled || actor.companyId !== previous.companyId ||
       cmd.companyId !== previous.companyId) throw new Error('Company access denied');
@@ -524,16 +1043,21 @@ export function applyCommand(previous,actor,cmd,now,track = true) {
   }
   if (previous.subscription.expires && now > previous.subscription.expires &&
       !['theme','billingRequest'].includes(cmd.type)) throw new Error('Subscription expired. Workspace is read-only.');
-  const commandModules={book:'booking',receipt:'payments',cancel:'booking',transfer:'booking',lateFee:'booking',
+  const commandModules={book:'booking',holdPlot:'booking',releasePlot:'booking',receipt:'payments',cancel:'booking',transfer:'booking',lateFee:'booking',
     decide:'approvals',approveCommission:'commissions',payout:'commissions',voucher:'vouchers',
     close:'vouchers',account:'accounts',expense:'expenses',purchase:'purchases',receivePurchase:'purchases',
     payPurchase:'purchases',payroll:'payroll',saveReport:'reportViews',stock:'stock'};
-  const section = ['upsert','delete','restore'].includes(cmd.type) ? cmd.section : commandModules[cmd.type];
+  const section = ['upsert','delete','restore','reviewOfficeRecord'].includes(cmd.type) ? cmd.section : commandModules[cmd.type];
   if (!planAllows(previous.subscription.plan,section)) {
     throw new Error('Module is unavailable on this plan');
   }
   const state = JSON.parse(JSON.stringify(previous));
-  if (['upsert','delete','restore'].includes(cmd.type)) recordCommand(state,actor,cmd,now);
+  if (['importBank','matchBank','submitClose','decideClose'].includes(cmd.type)) financeReview(state,actor,cmd,now);
+  else if (['upsert','delete','restore'].includes(cmd.type)) recordCommand(state,actor,cmd,now);
+  else if (['requestVisit','rescheduleVisit','decideVisit'].includes(cmd.type)) visitRequestAction(state,actor,cmd,now);
+  else if (cmd.type === 'addEnquiryMessage') addEnquiryMessage(state,actor,cmd,now);
+  else if (cmd.type === 'convertEnquiry') convertEnquiry(state,actor,cmd,now);
+  else if (['holdPlot','releasePlot'].includes(cmd.type)) plotHoldAction(state,actor,cmd,now);
   else if (cmd.type === 'book') book(state,actor,cmd,now);
   else if (cmd.type === 'receipt') receipt(state,actor,cmd,now);
   else if (cmd.type === 'lateFee') lateFeeAction(state,actor,cmd,now);
@@ -544,7 +1068,7 @@ export function applyCommand(previous,actor,cmd,now,track = true) {
     if (!row) throw new Error('Approval unavailable');
     const before={...row};
     if (cmd.approve === true) {
-      book(state,actor,row.request,now,true);
+      book(state,actor,{...row.request,requestedBy:row.requestedBy},now,true);
       state.bookings.at(-1).createdBy=row.requestedBy;
     }
     row.status=cmd.approve===true?'Approved':'Rejected';
@@ -554,6 +1078,7 @@ export function applyCommand(previous,actor,cmd,now,track = true) {
   else if (cmd.type === 'expense') expenseAction(state,actor,cmd,now);
   else if (cmd.type === 'stock') stockAction(state,actor,cmd,now);
   else if (['purchase','receivePurchase','payPurchase'].includes(cmd.type)) purchaseAction(state,actor,cmd,now);
+  else if (cmd.type==='reviewOfficeRecord') reviewOfficeRecord(state,actor,cmd,now);
   else if (cmd.type === 'payroll') payrollAction(state,actor,cmd,now);
   else if (cmd.type === 'saveReport') {
     if (!permitted(actor,'vouchers','view')) throw new Error('Reports permission denied');
@@ -650,4 +1175,59 @@ export function scheduleBalances(booking) {
     remaining -= paid;
     return {...row,fee,paid,balance:row.amount+fee-paid};
   });
+}
+
+export function campaignReport(workspace, from='', through='') {
+  const records=section=>(workspace.collections?.[section] ?? []).filter(row=>!row.deletedAt);
+  const inside=day=>day && (!from || day>=from) && (!through || day<=through);
+  const blank=(id,name)=>({id,name,leads:0,visits:0,converted:0,bookings:0,spend:0});
+  const rows=new Map(records('campaigns').map(row=>[row.id,blank(row.id,row.values.name)]));
+  const unattributed=blank('', 'Unattributed');
+  const group=id=>rows.get(id) ?? unattributed;
+  const leads=new Map(records('leads').map(row=>[row.id,row.values.campaign]));
+  const bookings=(workspace.bookings ?? []).filter(row=>!row.cancelledAt);
+  const converted=new Map(bookings.filter(row=>row.salesVisitId && (!through || row.date<=through))
+    .map(row=>[row.salesVisitId,row]));
+  for (const row of records('leads')) {
+    if (Number.isFinite(row.createdAt) && inside(new Date(row.createdAt+5*3600000).toISOString().slice(0,10))) {
+      group(row.values.campaign).leads++;
+    }
+  }
+  for (const row of records('salesVisits')) {
+    if (row.values.status!=='Completed' || !inside(row.values.due)) continue;
+    const booking=converted.get(row.id);
+    const campaign=group(booking ? booking.campaignId : leads.get(row.values.lead));
+    campaign.visits++;
+    if (booking) campaign.converted++;
+  }
+  for (const row of bookings) if (inside(row.date)) group(row.campaignId).bookings++;
+  for (const row of records('campaignSpend')) {
+    if (inside(row.values.due)) group(row.values.campaign).spend+=Math.round(Number(row.values.amount)*100);
+  }
+  const report=[...rows.values(),unattributed];
+  const total=blank('', 'Total');
+  for (const row of report) {
+    for (const key of ['leads','visits','converted','bookings','spend']) total[key]+=row[key];
+  }
+  return {rows:report,total};
+}
+
+export function officeForecast(workspace, today) {
+  const periods=new Map();
+  function add(day,key,amount) {
+    if (!day || !amount) return;
+    const month=day<today?'Overdue':day.slice(0,7);
+    if (!periods.has(month)) periods.set(month,{month,incoming:0,outgoing:0});
+    periods.get(month)[key]+=amount;
+  }
+  for (const booking of workspace.bookings ?? []) {
+    if (booking.cancelledAt) continue;
+    for (const due of scheduleBalances(booking)) add(due.due,'incoming',due.balance);
+  }
+  for (const row of workspace.collections.officePayments ?? []) {
+    if (!row.deletedAt && row.values.status==='Planned') {
+      add(row.values.due,'outgoing',Math.round(Number(row.values.amount)*100));
+    }
+  }
+  return [...periods.values()].sort((a,b)=>a.month===b.month?0:a.month==='Overdue'?-1:b.month==='Overdue'?1:a.month.localeCompare(b.month));
 }

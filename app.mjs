@@ -1,8 +1,7 @@
-import {attachStaffChat} from './staff-chat.mjs';
 import {API_URL,GOOGLE_CLIENT_ID} from './config.mjs';
-import {applyCommand,bookingBalance,modules,permitted,planAllows,scheduleBalances,stages} from './core/workspace.mjs';
+import {applyCommand,attendanceByShift,bookingBalance,campaignReport,closingBalances,leadSourceReport,matchingPlots,monthlyPayroll,modules,officeForecast,permitted,planAllows,scheduleBalances,stages} from './core/workspace.mjs';
 import {trialBalance} from './core/ledger.mjs';
-import {getVault,selectPasswordVault,makeKey,seal,unlock,clearVault,canUseDeviceUnlock,enableDeviceUnlock,removeDeviceUnlock,unlockWithDevice} from './vault.mjs';
+import {getVault,getRecoveryVaults,selectPasswordVault,makeKey,seal,unlock,clearVault,canUseDeviceUnlock,enableDeviceUnlock,removeDeviceUnlock,unlockWithDevice} from './vault.mjs';
 
 const one = (selector,root=document) => root.querySelector(selector);
 const app = one('#app');
@@ -10,7 +9,7 @@ const modal = one('#dialog');
 const html = value => String(value ?? '').replace(/[&<>"']/g, char => ({
   '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
 })[char]);
-const today = () => new Date().toLocaleDateString('en-CA');
+const today = () => new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Karachi'});
 const icon = {
   dashboard:'M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z',
   crm:'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M22 21v-2a4 4 0 0 0-3-4 M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M16 3a4 4 0 0 1 0 8',
@@ -24,22 +23,22 @@ const icon = {
   lock:'M6 11h12v10H6z M8 11V7a4 4 0 0 1 8 0v4', back:'M19 12H5m7-7-7 7 7 7',
   arrow:'M4 12h15 M13 6l6 6-6 6', sync:'M20 7a8 8 0 0 0-13-2L4 8m0-5v5h5 M4 17a8 8 0 0 0 13 2l3-3m0 5v-5h-5',
   bell:'M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9 M10 21h4',
-  plus:'M12 5v14 M5 12h14', calendar:'M4 6h16v14H4z M8 3v6m8-6v6M4 10h16',
+  download:'M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4', plus:'M12 5v14 M5 12h14', calendar:'M4 6h16v14H4z M8 3v6m8-6v6M4 10h16',
   menu:'M4 6h16M4 12h16M4 18h16', close:'M5 5l14 14M19 5L5 19'
 };
 const svg = name => '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="'+(icon[name] ?? icon.work)+'"/></svg>';
 const groups = {
-  dashboard:['Dashboard',[]],crm:['CRM',['leads','clients','dealers']],
-  inventory:['Inventory',['inventory','documents']],sales:['Sales',['booking','payments','commissions','approvals']],
-  finance:['Finance',['finance','expenses','vouchers','accounts','budgets','reportViews','audit']],
+  dashboard:['Dashboard',[]],crm:['CRM',['enquiries','leads','clients','dealers','leadSources','campaigns','campaignSpend','campaignAnalytics','plotMatchAlerts']],
+  inventory:['Inventory',['inventory','verifiedMaps','documents']],sales:['Sales',['booking','payments','commissions','approvals','dealFiles','salesVisits','visitRequests']],
+  finance:['Finance',['finance','dailyClose','officePayments','expenses','homeExpenses','vouchers','accounts','budgets','reportViews','audit']],
   work:['Work',['followups','tasks','staff','staffChat','attendance','payroll','templates']],
   settings:['Settings',['design','company','members','alerts','billing','health','connections','tickets']]
 };
-const labels = {staffChat:'Staff Chat',finance:'Reports',design:'Design Center',company:'Company',health:'Health & backup',connections:'Lead connections',platform:'Platform admin'};
+const labels = {campaignAnalytics:'Campaign Analytics',visitRequests:'Visit Requests',plotMatchAlerts:'Plot Match Alerts',leadSources:'Lead Sources',dailyClose:'Daily Closing',staffChat:'Staff Chat',finance:'Reports',design:'Design Center',company:'Company',health:'Health & backup',connections:'Lead connections',platform:'Platform admin'};
 const title = id => labels[id] ?? modules[id]?.name ?? 'Dashboard';
 const statuses = ['Available','On Hold','Booked','Sold'];
 const options = {
-  stage:stages,status:['Open','In progress','Done'],source:['Walk-in','Referral','Facebook','Instagram','WhatsApp','Website','Other'],
+  stage:stages,status:['Open','In progress','Done'],source:['Walk-in','Referral','Facebook','Instagram','WhatsApp','Website','Google Business','Other'],
   cash:['cash','bank','jazzcash','easypaisa'],frequency:['monthly','weekly','quarterly'],
   role:['Admin','Manager','Accountant','Sales Agent','Dealer','Viewer','Client']
 };
@@ -110,8 +109,29 @@ async function api(action,extra={},token=session?.token) {
   return payload.data;
 }
 
+const activeRows=new WeakMap();
+const recordIndexes=new WeakMap();
+const noRecords=[];
 function active(section) {
-  return (workspace?.collections?.[section] ?? []).filter(item => !item.deletedAt);
+  const records=workspace?.collections?.[section];
+  if (!records) return noRecords;
+  if (!activeRows.has(records)) activeRows.set(records,records.filter(item=>!item.deletedAt));
+  return activeRows.get(records);
+}
+
+function plotHold(row) {
+  return row?.plotHold?.expiresAt>Date.now() ? row.plotHold : null;
+}
+
+let holdRefreshAt=0;
+function plotStatus(row) {
+  const hold=plotHold(row);
+  if (hold && (!holdRefreshAt || hold.expiresAt<holdRefreshAt)) holdRefreshAt=hold.expiresAt;
+  return hold ? 'Held' : row.values.status;
+}
+
+function plotAvailable(row) {
+  return row.values.status==='Available' && !plotHold(row);
 }
 
 function available(id) {return availableFor(id,actor);}
@@ -121,18 +141,28 @@ function availableFor(id,subject) {
   if (saved?.revoked) return id==='health';
   if (id === 'dashboard' || ['design','health'].includes(id)) return true;
   if (id === 'staffChat') return canOpenStaffChat(subject);
+  if (id === 'visitRequests') return ['Owner','Admin'].includes(subject?.role);
+  if (id === 'plotMatchAlerts') return planAllows(workspace?.subscription?.plan,'alerts') &&
+    permitted(subject,'leads','view') && permitted(subject,'inventory','view');
+  if (id === 'campaignAnalytics') return permitted(subject,'campaignSpend','view');
+  if (id === 'leadSources') return permitted(subject,'leads','view');
   if (id === 'connections') return ['Owner','Admin'].includes(subject?.role);
   if (id === 'platform') return session?.superAdmin === true;
   if (!planAllows(workspace?.subscription?.plan,id)) return false;
   if (id === 'company') return permitted(subject,'alerts','edit');
-  if (id === 'finance') return permitted(subject,'vouchers','view');
+  if (id === 'finance' || id === 'dailyClose') return permitted(subject,'vouchers','view');
   return permitted(subject,id,'view');
 }
 
-function info(section,id) {return active(section).find(row => row.id === id)?.values.name ?? '—';}
+function info(section,id) {
+  const rows=active(section);
+  if (!recordIndexes.has(rows)) recordIndexes.set(rows,new Map(rows.map(row=>[row.id,row])));
+  return recordIndexes.get(rows).get(id)?.values.name ?? '—';
+}
 function choices(section) {return active(section).map(row => [row.id,row.values.name]);}
 
 function applyLocal(state,command) {
+  if (['holdPlot','releasePlot'].includes(command.type)) return state;
   const hasAccounts = state.accounts.length > 0;
   const prepared = !hasAccounts && ['book','receipt'].includes(command.type) ? {
     ...state,accounts:[['cash','Asset'],['bank','Asset'],['jazzcash','Asset'],
@@ -155,10 +185,24 @@ function project() {
   }
 }
 
+const loginHintKey='asaas-login-workspace-v1';
+function rememberLoginWorkspace(data) {
+  try {
+    if (data.revoked || !data.access || data.base.revision<0) localStorage.removeItem(loginHintKey);
+    else localStorage.setItem(loginHintKey,JSON.stringify({companyId:data.base.companyId,
+      actorId:data.actor.id,revision:data.base.revision,access:data.access}));
+  } catch { /* Storage is optional. */ }
+}
+function loginWorkspaceHint() {
+  try {return JSON.parse(localStorage.getItem(loginHintKey));}
+  catch {return null;}
+}
+
 async function commit(next) {
   const newGeneration = await seal(key,salt,next,generation);
   saved = next;
   generation = newGeneration;
+  rememberLoginWorkspace(next);
 }
 
 let pendingSave = Promise.resolve();
@@ -423,7 +467,7 @@ function canOpenStaffChat(user=actor) {
     ['Owner','Admin','Manager','Accountant','Sales Agent','Viewer'].includes(user.role));
 }
 
-const staffChat = attachStaffChat({
+const staffChatOptions = {
   getContext: () => !resumeRequested && key && workspace && session?.token && canOpenStaffChat() ? {
     scope: [versionCounter, workspace.companyId, actor.id, actor.role, session.token].join(':'),
     version: versionCounter, actorId: actor.id, canManageChat: ['Owner','Admin'].includes(actor.role), companyId: workspace.companyId,
@@ -456,13 +500,30 @@ const staffChat = attachStaffChat({
     pendingSave = operation.catch(() => {});
     return operation;
   }
-});
+};
+
+let staffChat, staffChatLoading, staffChatWarmup;
+function loadStaffChat() {
+  if (staffChatLoading) return staffChatLoading;
+  staffChatLoading=import('./staff-chat.mjs').then(({attachStaffChat})=>{
+    staffChat=attachStaffChat(staffChatOptions);
+    staffChat?.reset();
+    if (route==='staffChat' && canOpenStaffChat() && key) {
+      staffChat.mountPage(one('#staff-chat-page'));
+    }
+  }).catch(()=>{
+    staffChatLoading=undefined;
+    const panel=one('#staff-chat-page');
+    if (panel) panel.textContent='Chat could not load. Reopen Staff Chat to try again.';
+  });
+  return staffChatLoading;
+}
 
 let signupMode = false;
 let loginPassword;
 
 function render({preserve=false}={}) {
-  staffChat.reset();
+  staffChat?.reset();
   if (!workspace || !actor) return;
   if (!available(route)) route=saved?.revoked?'health':'dashboard';
   document.title=appName;
@@ -471,19 +532,27 @@ function render({preserve=false}={}) {
   themeApply(theme);
   const nav=['Default','Bottom Tab Bar','Floating Dock','Left Sidebar','Icon Rail','Top Tabs','Hamburger Drawer','Command Palette'].includes(theme.nav) ? theme.nav : 'Default';
   const navClass = nav.toLowerCase().replaceAll(' ','-');
-  staffChat.detachPage(route === 'staffChat');
+  staffChat?.detachPage(route === 'staffChat');
   app.innerHTML='<div class="shell nav-'+navClass+'">'+sidebar(theme)+'<div class="workarea">'+
     '<header class="topbar"><div class="top-left"><button class="icon-btn menu-toggle" title="All sections" aria-label="All sections" data-go="allSections">'+svg('menu')+'</button>'+
     (workspace.settings.logoVisible!==false&&smallImage(workspace.settings.logo,'Company logo')?'<span class="header-logo">'+smallImage(workspace.settings.logo,'Company logo')+'</span>':'')+
     '<button class="search-launch" data-go="search">'+svg('search')+'<span>Search workspace</span><kbd>Ctrl K</kbd></button></div>'+
-    '<div class="top-actions"><button class="icon-btn install-launch" title="Install app" aria-label="Install app" data-go="install">'+svg('plus')+'</button><button class="sync-pill" data-go="sync">Synced</button>'+
+    '<div class="top-actions"><button class="sync-pill" data-go="sync">Synced</button>'+
     (canOpenStaffChat()?'<button class="icon-btn" title="Staff Chat" aria-label="Staff Chat" data-go="staffChat">💬</button>':'')+
     '<button class="icon-btn" title="Notifications" data-go="notifications">'+svg('bell')+'</button>'+
-    '<button class="avatar" title="My profile" aria-label="My profile" data-go="myProfile">'+profileAvatar()+'</button></div></header>'+
+    '<button class="avatar" title="My profile" aria-label="My profile" data-go="myProfile">'+profileAvatar()+'</button>'+installControl()+'</div></header>'+
     mobileDock()+'<main id="main" tabindex="-1"><div id="notice"></div>'+
     (route === 'dashboard' ? '' : '<div class="crumb"><button data-go="back">'+svg('back')+' Back</button><span>Dashboard <span class="muted">/</span> '+html(title(route))+'</span></div>')+
     groupTabs()+page()+'</main></div></div>';
-  if (route === 'staffChat') staffChat.mountPage(one('#staff-chat-page'));
+  if (route==='staffChat') {
+    if (staffChat) staffChat.mountPage(one('#staff-chat-page'));
+    else void loadStaffChat();
+  } else if (!staffChatLoading && !staffChatWarmup && canOpenStaffChat()) {
+    staffChatWarmup=setTimeout(()=>{
+      staffChatWarmup=undefined;
+      if (key && canOpenStaffChat()) void loadStaffChat();
+    },100);
+  }
   if (!preserve) one('#main')?.classList.add('page-enter');
   statusView();
   if (preserve) window.scrollTo(0,y);
@@ -503,7 +572,7 @@ function sections(rows,columns,renderer) {
     '</tr></thead><tbody>'+rows.map(renderer).join('')+'</tbody></table></div>';
 }
 const tr = (...cells) => '<tr>'+cells.map(cell=>'<td>'+cell+'</td>').join('')+'</tr>';
-const tag = text => '<span class="tag '+(text === 'Booked' || text === 'Pending' ? 'warm' : ['Available','Approved','Paid','Sold','Done','Won'].includes(text) ? 'green' : '')+'">'+html(text || '—')+'</span>';
+const tag = text => '<span class="tag '+(['Booked','Pending','Held','On Hold'].includes(text) ? 'warm' : ['Available','Approved','Paid','Sold','Done','Won'].includes(text) ? 'green' : '')+'">'+html(text || '—')+'</span>';
 const actionLink = (label,action) => '<button class="text-button" data-go="'+html(action)+'">'+html(label)+'</button>';
 
 function matchesDashboardDate(date) {
@@ -520,7 +589,7 @@ function totals() {
   const leads=active('leads').filter(row=>!dashboardFrom&&!dashboardTo||
     matchesDashboardDate(row.createdAt?new Date(row.createdAt).toLocaleDateString('en-CA'):''));
   const open=leads.filter(row=>!['Won','Lost'].includes(row.values.stage)).length;
-  const available=active('inventory').filter(row=>row.values.status==='Available').length;
+  const available=active('inventory').filter(plotAvailable).length;
   return {sales,collections,pending,open,available,leads,bookings,receipts};
 }
 
@@ -631,6 +700,74 @@ function dashboardClock(now = new Date()) {
   return {date:karachiDate.format(now),time:karachiTime.format(now),prefix,name};
 }
 
+function isUnansweredEnquiry(row) {
+  return !row.conversion && row.values.status !== 'Closed' && enquiryNeedsReply(row);
+}
+
+function dashboardWork() {
+  const rows = [];
+  const add = (type, name, date, target) => rows.push({type, name, date, target});
+  if (available('followups')) {
+    for (const row of active('followups').filter(row=>['Today','Overdue'].includes(followupTiming(row)))) {
+      add('Follow-up',row.values.name,row.values.due,'details:followups:'+row.id);
+    }
+  }
+  if (available('booking') && ['Owner','Admin','Accountant'].includes(actor.role)) {
+    for (const row of upcoming().filter(row=>row.due<=today())) {
+      add('Installment',row.name,row.due,'bookingDetail:'+row.reference);
+    }
+  }
+  if (available('visitRequests')) {
+    for (const row of (workspace.visitRequests || []).filter(row=>row.status==='Pending')) {
+      add('Visit request',info('inventory',row.item),row.day,'visitRequests');
+    }
+  }
+  if (available('approvals')) {
+    for (const row of (workspace.approvals || []).filter(row=>row.status==='Pending')) {
+      add('Approval',row.kind || 'Pending review',row.date || '', 'approvals');
+    }
+  }
+  return '<section class="panel"><h2>Aaj ka Kaam</h2>'+
+    sections(rows.sort((a,b)=>a.date.localeCompare(b.date)),['Work','Record','Due date'],row=>
+      tr(html(row.type),actionLink(row.name,row.target),html(row.date || '—')))+'</section>';
+}
+
+function dashboardFinanceWork() {
+  if (!['Owner','Admin','Accountant'].includes(actor.role)) return '';
+  const days = Array.from({length:7},(_,offset)=>{
+    const day = new Date(today()+'T00:00:00Z');
+    day.setUTCDate(day.getUTCDate()+offset);
+    return day.toISOString().slice(0,10);
+  });
+  const expected = new Map(days.map(day=>[day,0]));
+  const actual = new Map(days.map(day=>[day,0]));
+  for (const booking of workspace.bookings.filter(row=>!row.cancelledAt)) {
+    for (const row of scheduleBalances(booking)) {
+      if (expected.has(row.due)) expected.set(row.due,expected.get(row.due)+row.balance);
+    }
+  }
+  for (const row of workspace.payments) {
+    if (actual.has(row.date)) actual.set(row.date,actual.get(row.date)+row.amount);
+  }
+  const receivables = available('booking') && available('payments') ?
+    '<section class="panel"><h2>Next 7 days</h2>'+
+      sections(days,['Date','Installments still due','Receipts posted'],day=>
+        tr(html(day),html(amount(expected.get(day))),html(amount(actual.get(day)))))+'</section>' : '';
+  const exceptions = [];
+  if (available('dailyClose')) {
+    for (const row of (workspace.bankStatement || []).filter(row=>!row.paymentId))
+      exceptions.push(['Unmatched bank credit',row.ref,row.date,'matchBank:'+encodeURIComponent(row.id)]);
+    const latest = new Map((workspace.dailyReviews || []).map(row=>[row.day,row]));
+    for (const row of latest.values()) {
+      if (row.status==='Returned') exceptions.push(['Returned closing',row.day,row.day,'dashboardClose:'+row.day]);
+    }
+  }
+  if (saved.failures.length || onlineError) exceptions.push(['Sync needs review','Health & backup',today(),'health']);
+  return receivables+(exceptions.length?'<section class="panel"><h2>Exceptions</h2>'+
+    sections(exceptions,['Type','Record','Date'],([type,name,day,target])=>
+      tr(html(type),actionLink(name,target),html(day)))+'</section>':'');
+}
+
 function dashboard() {
   const stats=totals();
   const preset=currentTheme().preset;
@@ -639,10 +776,13 @@ function dashboard() {
   const feature=layout!=='classic';
   const dueFollowups=available('followups') ? active('followups')
     .filter(row=>['Today','Overdue'].includes(followupTiming(row))).length : 0;
+  const unanswered=active('enquiries').filter(isUnansweredEnquiry);
+  const receiptsToday=workspace.payments.filter(row=>row.date===today());
   const statsCards=[
+    ['Unanswered enquiries',unanswered.length,'crm','enquiries','violet'],
     ['Leads in range',stats.leads.length,'crm','leads','violet'],
     ['Follow-ups due',dueFollowups,'calendar','followups','peach'],
-    ['Collections',amount(stats.collections),'finance','payments','mint'],
+    ['Today’s collections',amount(receiptsToday.reduce((sum,row)=>sum+row.amount,0)),'finance','payments','mint'],
     ['Bookings',stats.bookings.length,'sales','booking','blue'],
     ['Current outstanding',amount(stats.pending),'calendar','booking','peach'],
     ['Booking sales',amount(stats.sales),'sales','booking','violet'],
@@ -651,9 +791,9 @@ function dashboard() {
   ];
   const quick=[['Add lead','new:leads','leads','crm'],['New booking','newBooking','booking','sales'],
     ['Record payment','newReceipt','payments','finance'],['Add property','new:inventory','inventory','inventory']];
-  const highlights=new Set(['Leads in range','Follow-ups due','Collections','Bookings']);
+  const highlights=new Set(['Unanswered enquiries','Leads in range','Follow-ups due','Today’s collections','Bookings']);
   const metricCard=([name,value,glyph,go,tint])=>'<button data-go="'+
-    (go==='followups'?go:'dashboardList:'+go+(name==='Current outstanding'?':current':''))+'" class="metric"><span class="metric-icon '+tint+'">'+
+    ('dashboardList:'+go+(name==='Current outstanding'?':current':name==='Today’s collections'?':today':''))+'" class="metric"><span class="metric-icon '+tint+'">'+
     svg(glyph)+'</span><span class="metric-label">'+html(name)+'</span><strong>'+html(value)+'</strong>'+svg('arrow')+'</button>';
   const visibleStats=statsCards.filter(([,,,section])=>available(section));
   const grouped=new Map();
@@ -666,8 +806,12 @@ function dashboard() {
   const leadCount = stats.leads.length;
   const won=stats.leads.filter(row=>row.values.stage==='Won').length;
   const conversion=leadCount ? Math.round(won/leadCount*100) : 0;
-  const dealerTotals=active('dealers').map(row=>[row.values.name,stats.bookings.filter(booking=>booking.dealer===row.id)
-    .reduce((sum,booking)=>sum+booking.net,0)]).sort((a,b)=>b[1]-a[1]).slice(0,5);
+  const dealerSales=new Map();
+  for (const booking of stats.bookings) {
+    if (booking.dealer) dealerSales.set(booking.dealer,(dealerSales.get(booking.dealer) ?? 0)+booking.net);
+  }
+  const dealerTotals=active('dealers').map(row=>[row.values.name,dealerSales.get(row.id) ?? 0])
+    .sort((a,b)=>b[1]-a[1]).slice(0,5);
   const financial=available('finance') ? financeTotals(true,dashboardFrom,dashboardTo) : null;
   const sources=new Map();
   for(const lead of stats.leads){
@@ -696,6 +840,7 @@ function dashboard() {
     '<form id="dashboard-filter" class="dashboard-filter">'+input('from','From date',dashboardFrom,'date')+input('to','To date',dashboardTo,'date')+
     '<div class="head-actions"><button type="submit" class="primary">Apply dates</button>'+
     button('All dates','clearDashboardDates')+'</div></form></details></div>'+
+    dashboardWork()+dashboardFinanceWork()+
     '<div class="dashboard-priority"><div class="metrics">'+visibleStats.filter(([label])=>highlights.has(label)).map(metricCard).join('')+'</div>'+
     (feature?'<div class="overview-focus">'+(layout!=='slate'&&available('payments')?dashboardCollections(stats.receipts,stats.collections):'')+
       followupDashboard()+'</div>':followupDashboard())+'</div>'+
@@ -722,10 +867,10 @@ function dashboard() {
           '<div class="funnel-track" aria-hidden="true"><i style="--fill:'+Math.round(count/Math.max(1,leadCount)*100)+'%"></i></div></div>';
       }).join('')+'</section>':'')+
       (available('inventory')?'<section class="panel overview-inventory"><div class="panel-head"><h2>Inventory status</h2>'+button('View inventory','inventory')+'</div>'+
-        statuses.map(status=>{
+        [...new Set([...statuses,'Held'])].map(status=>{
           const inventory=active('inventory');
-          const count=inventory.filter(row=>row.values.status===status).length;
-          return '<div class="pair funnel-stage"><span>'+html(status)+'</span><b>'+count+'</b>'+
+          const count=inventory.filter(row=>plotStatus(row)===status).length;
+          return '<div class="pair funnel-stage"><span>'+actionLink(status,'dashboardList:inventory:'+status)+'</span><b>'+count+'</b>'+
             '<div class="funnel-track" aria-hidden="true"><i style="--fill:'+Math.round(count/Math.max(1,inventory.length)*100)+'%"></i></div></div>';
         }).join('')+'</section>':'')+
       (teal&&available('commissions')?dashboardCommissions():'')+'</div>'+
@@ -779,7 +924,7 @@ function inventoryCards(rows) {
     const v=row.values;
     return '<button class="item-card property-card" data-go="details:inventory:'+row.id+'"><div class="cover property-cover">'+
       (smallImage(v.cover,v.name)||'<span class="property-symbol">'+svg('inventory')+'</span>')+
-      '<span class="property-status">'+tag(v.status)+'</span></div><div class="item-body"><h3>'+html(v.name)+'</h3>'+
+      '<span class="property-status">'+tag(plotStatus(row))+'</span></div><div class="item-body"><h3>'+html(v.name)+'</h3>'+
       '<p>'+html([v.category,v.size,v.location].filter(Boolean).join(' · '))+'</p><b>'+
       html(v.price ? amount(Math.round(Number(v.price)*100)) : '—')+'</b></div></button>';
   }).join('')+'</div>';
@@ -806,7 +951,92 @@ function pipelineTable(rows) {
   }).join('')+'</div>';
 }
 
+function enquiryNeedsReply(row) {
+  const latest=(row.messages ?? []).slice().reverse().find(entry=>entry.direction!=='Internal note');
+  return latest ? latest.direction==='Inbound' : ['New','Waiting'].includes(row.values.status || 'New');
+}
+
+function enquiryConversation(row) {
+  const messages=row.messages ?? [];
+  const latest=messages.slice(-50).reverse();
+  return '<section class="panel"><h3>Conversation log</h3><p class="muted">Record messages received or sent outside Asaas.</p>'+
+    sections(latest,['When','Direction','Channel','Message'],entry=>tr(
+      html(displayDate(entry.at)),tag(entry.direction),html(entry.channel),html(entry.body)))+
+    (messages.length>50?'<p>Showing the latest 50 entries.</p>':'')+
+    (permitted(actor,'enquiries','edit')?button('Log message','enquiryMessage:'+row.id,true):'')+'</section>';
+}
+
+function enquiriesPage() {
+  const rows=active('enquiries');
+  const history=filter==='converted';
+  return heading('Online Enquiries',history?'Completed transfers and linked records.':'Reply, assign an agent or transfer an enquiry.',
+    button(history?'Active inbox':'Converted history','enquiryHistory')+
+    (permitted(actor,'enquiries','add')?button('Add enquiry','new:enquiries',true):''))+
+    sections(rows.filter(row=>Boolean(row.conversion)===history).slice().reverse(),['Contact','Source','Assigned','Status','Action'],row=>tr(
+      actionLink(row.values.name,'details:enquiries:'+row.id),html(row.values.source || 'Other'),
+      html(row.values.assigned || 'Unassigned'),
+      tag(row.conversion?'Converted':row.values.status || 'New')+
+        (enquiryNeedsReply(row) && row.values.status!=='Closed'?tag('Needs reply'):''),row.conversion && available(row.conversion.section)
+        ?actionLink('Open '+(row.conversion.section==='leads'?'lead':'client'),'details:'+row.conversion.section+':'+row.conversion.recordId)
+        :actionLink('Open enquiry','details:enquiries:'+row.id)));
+}
+
+let attendanceDate='';
+let attendanceMonth='';
+let homeExpenseMonth='';
+function attendancePage() {
+  const day=attendanceDate || today();
+  const rows=active('attendance').filter(row=>row.values.due===day);
+  const month=attendanceMonth || day.slice(0,7);
+  const monthly=new Map();
+  for (const {values} of attendanceByShift(active('attendance'))) {
+    if (!values.employee || !values.due?.startsWith(month)) continue;
+    if (!monthly.has(values.employee)) monthly.set(values.employee,{Present:0,Late:0,Absent:0,Leave:0,overtime:0});
+    const totals=monthly.get(values.employee);
+    if (['Present','Late','Absent','Leave'].includes(values.status)) totals[values.status]++;
+    const minutes=Number(values.overtime || 0);
+    if (Number.isInteger(minutes) && minutes>0 && minutes<=1440) totals.overtime+=minutes;
+  }
+  return heading('Attendance','Review daily entries and monthly totals.',permitted(actor,'attendance','add')?
+    button('Add attendance','new:attendance',true):'')+
+    '<div class="panel">'+input('attendanceDate','Date',day,'date')+'</div>'+
+    sections(rows,['Employee','Status','Shift','Check-in','Check-out','Overtime (min)',''],row=>tr(
+      html(info('staff',row.values.employee)),tag(row.values.status),html(row.values.shift || '—'),
+      html(row.values.checkIn || '—'),html(row.values.checkOut || '—'),html(row.values.overtime || '0'),
+      actionLink('Open','details:attendance:'+row.id)))+
+    '<section class="panel"><h2>Monthly summary</h2>'+input('attendanceMonth','Month',month,'month')+
+    sections([...monthly],['Employee','Present','Late','Absent','Leave','Overtime (min)'],([id,totals])=>tr(
+      html(info('staff',id)),html(totals.Present),html(totals.Late),html(totals.Absent),html(totals.Leave),html(totals.overtime)))+'</section>';
+}
+
+function homeExpensesPage() {
+  const month=homeExpenseMonth || today().slice(0,7);
+  const rows=active('homeExpenses').filter(row=>row.values.due?.startsWith(month)).sort((a,b)=>b.values.due.localeCompare(a.values.due));
+  return heading('Home Expenses','Private household spending.',button('Add expense','new:homeExpenses',true))+
+    '<div class="panel">'+input('homeExpenseMonth','Month',month,'month')+
+    '<p><strong>'+html(amount(rows.reduce((sum,row)=>sum+Math.round(Number(row.values.amount)*100),0)))+'</strong> spent</p></div>'+
+    sections(rows,['Date','Expense','Category','Amount'],row=>tr(html(row.values.due),
+      actionLink(row.values.name,'details:homeExpenses:'+row.id),html(row.values.category || '—'),
+      html(amount(Math.round(Number(row.values.amount)*100)))));
+}
+
+function recordFieldLabel(key,value) {
+  if (!value) return value;
+  if (key==='booking') {
+    const booking=workspace.bookings.find(row=>row.id===value);
+    return booking ? bookingChoice(booking) : '—';
+  }
+  if (key==='campaign' && available('campaigns')) return info('campaigns',value);
+  if (key==='lead' && available('leads')) return info('leads',value);
+  if (key==='client') return clientLabel(value);
+  if (key==='item' && available('inventory')) return info('inventory',value);
+  return value;
+}
+
 function collection(section) {
+  if (section==='enquiries') return enquiriesPage();
+  if (section==='attendance') return attendancePage();
+  if (section==='homeExpenses') return homeExpensesPage();
   const rows=filteredRows(section);
   const add=permitted(actor,section,'add') ? button('+ Add '+title(section).replace(/s$/,''),'new:'+section,true) : '';
   const details={leads:'Track inquiries and move leads through the sales pipeline.',clients:'Find client records, bookings, payments and documents.',
@@ -820,9 +1050,10 @@ function collection(section) {
     section==='leads' && pipeline ? pipelineTable(rows) :
     section==='followups' ? followupCards(rows.slice(0,limit)) :
     catalogViews.has(section) ? peopleCards(section,rows.slice(0,limit)) :
-    sections(rows.slice(0,limit),[...fields.map(([,label])=>label),''],row=>tr(...fields.map(([key])=>
+    sections(rows.slice(0,limit),[...fields.map(([,label])=>label),...(['verifiedMaps','dealFiles'].includes(section)?['Review']:[]),''],row=>tr(...fields.map(([key])=>
       key==='name'?actionLink(row.values.name,'details:'+section+':'+row.id):
-      key==='lead'&&available('leads')?html(info('leads',row.values.lead)):cell(key,row.values[key])),
+      cell(key,recordFieldLabel(key,row.values[key]))),
+      ...(['verifiedMaps','dealFiles'].includes(section)?[tag(isReviewed(row)?'Verified':'Awaiting review')]:[]),
       actionLink('Open','details:'+section+':'+row.id)+
         (section==='followups'&&available('leads')?
           contactActions(active('leads').find(item=>item.id===row.values.lead)?.values.phone):''))))+
@@ -847,7 +1078,7 @@ function paymentsPage() {
     sections(workspace.payments.slice().reverse(),['Date','Client','Account','Amount',''],row=>{
       const booking=workspace.bookings.find(item=>item.id===row.booking);
       return tr(html(row.date),html(clientLabel(booking?.client)),html(row.account),html(amount(row.amount)),
-        canExport('payments') ? actionLink('Receipt PDF','receiptPdf:'+row.id) : '');
+        canExport('payments') ? actionLink('Receipt PDF','receiptPdf:'+row.id)+' '+actionLink('Print','printReceipt:'+row.id) : '');
     });
 }
 
@@ -1034,13 +1265,25 @@ function recordForm(section,row,prefill={},afterSave) {
     .filter(([name])=>section!=='inventory'||!['quantity','reorder'].includes(name))
     .map(([name,label])=>{
     const value=values[name] ?? '';
+    if (name==='portalVisibility') return ['Owner','Admin'].includes(actor.role)
+      ? select(name,label,['Private','Shared'],value || 'Private') : '';
     if (['notes','description','body'].includes(name)) return textarea(name,label,value);
     if (['cover','attachment'].includes(name)) return input(name,label,'','file',
       'accept="'+(name==='cover'?'image/png,image/jpeg,image/webp':'image/png,image/jpeg,image/webp,application/pdf')+'"');
+    if (section==='attendance' && ['checkIn','checkOut'].includes(name)) return input(name,label,value,'time');
+    if (section==='attendance' && name==='overtime') return input(name,label,value,'number','min="0" max="1440" step="1"');
+    if (name==='status' && section==='officePayments') return select(name,label,['Planned','Paid','Cancelled'],value || 'Planned');
+    if (name==='booking' && section==='dealFiles') return select(name,label,workspace.bookings.filter(row=>!row.cancelledAt)
+      .map(row=>[row.id,bookingChoice(row)]),value,'Choose booking');
+    if (name==='category' && section==='dealFiles') return select(name,label,dealChecklist,value,'Choose checklist item');
+    if (name==='status' && section==='salesVisits') return select(name,label,['Planned','Completed','Cancelled'],value || 'Planned');
+    if (name==='status' && section==='enquiries') return select(name,label,['New','Replied','Waiting','Closed'],value || 'New');
+    if (name==='status' && section==='attendance') return select(name,label,
+      [...new Set(['Present','Late','Absent','Leave',...(value?[value]:[])])],value || 'Present');
     if (name==='status') return select(name,label,section==='inventory' ?
       ['Available','On Hold',...(['Booked','Sold'].includes(value)?[value]:[])] : options.status,value);
     if (name==='stage' || name==='source') return select(name,label,options[name],value);
-    const map={dealer:'dealers',client:'clients',item:'inventory',lead:'leads',employee:'staff'};
+    const map={campaign:'campaigns',dealer:'dealers',client:'clients',item:'inventory',lead:'leads',employee:'staff'};
     if (map[name]) return select(name,label,name==='client'?clientChoices():choices(map[name]),value,'Select '+label.toLowerCase());
     if (name==='account') return select(name,label,workspace.accounts.map(a=>[a.id,a.name]),value,'Select account');
     return input(name,label,value,name==='due'?'date':name==='email'?'email':['phone','customerPhone'].includes(name)?'tel':'text',
@@ -1048,16 +1291,20 @@ function recordForm(section,row,prefill={},afterSave) {
   });
   const formSections=[
     ['Contact details','crm',['name','phone','email','cnic']],
-    ['Property interest','inventory',['interest','budget','source']],
-    ['Lead tracking','work',['stage','assigned','notes']]
+    ['Property interest','inventory',['interest','budget','desiredSize','desiredSociety','desiredBlock','source']],
+    ['Lead tracking','work',['stage','assigned','campaign','notes']]
   ];
   const fields=section==='leads'?formSections.map(([label,glyph,names])=>
     '<fieldset class="lead-section"><legend>'+svg(glyph)+html(label)+'</legend><div class="lead-fields">'+
     names.map(name=>entries[Object.keys(modules.leads.fields).indexOf(name)]).join('')+'</div></fieldset>').join(''):entries.join('');
   formPanel((row?'Edit ':'Add ')+title(section).replace(/s$/,''),
-    section==='leads'?'Capture contact details, property interest and the sales stage.':'',fields,async data=>{
+    section==='leads'?'Capture contact details, property interest and the sales stage.':'',
+    (['leads','followups'].includes(section)
+      ?'<div><button type="button" class="secondary" data-go="dictateNotes">🎙 Roman Urdu voice</button><p class="muted" role="status" data-dictation-status></p></div>'
+      :'')+fields,async data=>{
     for (const name of ['cover','attachment']) if (Object.hasOwn(data,name)) {
-      const encoded=await readFile(data[name],name==='cover');
+      const proofImage=['dealFiles','verifiedMaps'].includes(section) && data[name]?.type?.startsWith('image/');
+      const encoded=await readFile(data[name],name==='cover' || proofImage,proofImage?2000:1150);
       if (encoded) data[name]=encoded; else delete data[name];
     }
     for (const name of amountKeys) if (data[name]) cents(data[name]);
@@ -1090,7 +1337,8 @@ function clientProfile(row,tab='overview') {
     '</span><div><span>Outstanding balance</span><strong>'+html(amount(bookings.reduce((total,entry)=>total+bookingBalance(entry),0)))+
     '</strong></div>'+contactActions(v.phone)+'</section><nav class="profile-tabs" aria-label="Client profile sections">'+
     tabs.map(([key,label])=>'<button aria-pressed="'+(tab===key)+'" data-go="clientTab:'+id+':'+key+'">'+label+'</button>').join('')+'</nav>'+content+
-    '<div class="dialog-actions">'+(canExport('clients')?button('Statement PDF','statement:clients:'+id):'')+
+    '<div class="dialog-actions">'+(row.enquiryOrigin && available('enquiries')
+      ?button('Original enquiry','details:enquiries:'+row.enquiryOrigin.id):'')+(canExport('clients')?button('Statement PDF','statement:clients:'+id):'')+
     (permitted(actor,'clients','delete')?button('Move to recycle bin','delete:clients:'+id):'')+
     (permitted(actor,'clients','edit')?button('Edit client','edit:clients:'+id,true):'')+'</div>');
 }
@@ -1102,6 +1350,34 @@ function recordDetail(section,id) {
   if (section==='clients') return clientProfile(row);
   const v=row.values;
   let extra = '';
+  if (['verifiedMaps','dealFiles'].includes(section)) {
+    extra+='<p>'+tag(isReviewed(row)?'Office verified':'Awaiting review')+
+      (isReviewed(row)?' '+html(displayDate(row.officeReview.at)):'')+'</p>';
+    if (v.attachment?.startsWith('data:image/')) extra+=smallImage(v.attachment,v.name);
+    if (permitted(actor,section,'approve')) extra+=button(isReviewed(row)?'Remove verification':'Verify reviewed file',
+      'officeReview:'+section+':'+id);
+  }
+  if (section==='leads' && available('inventory')) {
+    const preferences={budget:v.budget,size:v.desiredSize,society:v.desiredSociety,block:v.desiredBlock};
+    const hasPreferences=Object.values(preferences).some(value=>String(value ?? '').trim());
+    const label=hasPreferences
+      ? 'Matching plots ('+matchingPlots(active('inventory'),preferences).length+')'
+      : 'Find matching plots';
+    extra+=button(label,(hasPreferences?'savedPlotMatches:':'plotMatches:')+id);
+    if (hasPreferences) extra+=button('Change match filters','plotMatches:'+id);
+  }
+  if (row.enquiryOrigin) extra+= list([['Enquiry source',row.enquiryOrigin.source]])+
+    (available('enquiries')?button('Original enquiry','details:enquiries:'+row.enquiryOrigin.id):'');
+  if (section==='enquiries') {
+    extra+=enquiryConversation(row)+contactActions(v.phone);
+    if (v.phone && permitted(actor,'enquiries','edit')) extra+=button('Draft WhatsApp reply','enquiryWhatsApp:'+id);
+    if (v.email) extra+='<a href="mailto:'+html(encodeURIComponent(v.email))+'">Reply by email</a>';
+    if (!row.conversion && permitted(actor,section,'edit')) {
+      if (permitted(actor,'leads','add')) extra+=button('Move to Leads','convertEnquiry:'+id+':lead');
+      if (permitted(actor,'leads','add') && permitted(actor,'followups','add')) extra+=button('Create Call Lead','convertEnquiry:'+id+':call');
+      if (permitted(actor,'clients','add')) extra+=button('Convert to Client','convertEnquiry:'+id+':client');
+    }
+  }
   if (section==='dealers') {
     const rows=workspace.bookings.filter(booking=>booking.dealer===id);
     extra += '<h3>Bookings</h3>'+sections(rows,['Item','Price','Paid','Balance'],booking=>tr(
@@ -1112,6 +1388,16 @@ function recordDetail(section,id) {
     if (canExport(section)) extra += button('Statement PDF','statement:'+section+':'+id);
   }
   if (section==='inventory') {
+    const hold=plotHold(row);
+    const pending=saved.queue.some(cmd=>cmd.item===id && ['holdPlot','releasePlot'].includes(cmd.type));
+    if (hold) extra+=list([['Plot hold expires',displayDate(hold.expiresAt)]]);
+    if (pending) extra+='<p role="status">Waiting for server confirmation.</p>';
+    else if (available('booking') && permitted(actor,'booking','add') && v.status==='Available') {
+      if (!hold) extra+=button('Hold plot','holdPlot:'+id);
+      else if (hold.actorId===actor.id || ['Owner','Admin'].includes(actor.role)) {
+        extra+=button('Release hold','releasePlot:'+id+':'+hold.id);
+      }
+    }
     const gallery=active('documents').filter(item=>item.values.item===id&&item.values.attachment?.startsWith('data:image/'));
     if(gallery.length) extra+='<h3>Gallery</h3><div class="gallery-strip">'+gallery.map(item=>
       '<figure>'+smallImage(item.values.attachment,item.values.name)+'<figcaption>'+html(item.values.name)+'</figcaption></figure>').join('')+'</div>';
@@ -1125,7 +1411,7 @@ function recordDetail(section,id) {
       audit=>tr(html(displayDate(audit.at)),html(audit.after.values.price || '—'),html(info('dealers',audit.after.values.dealer))));
   }
   if (section==='templates'&&canExport('templates')) extra+=button('Generate PDF','templatePdf:'+id);
-  if (v.attachment) extra += button('Download attachment','attachment:'+id);
+  if (v.attachment) extra += button('Download attachment','attachment:'+id+':'+section);
   const linkedLead=section==='followups'&&available('leads')&&active('leads').find(item=>item.id===v.lead);
   const phone=linkedLead?.values?.phone||v.phone||v.customerPhone;
   const stage=section==='leads'&&permitted(actor,'leads','edit')?
@@ -1152,7 +1438,7 @@ function recordDetail(section,id) {
   }
   showDialog(v.name,(v.cover?'<div class="detail-cover">'+smallImage(v.cover,v.name)+'</div>':'')+
     list(Object.entries(modules[section].fields).filter(([key])=>!['cover','attachment','stage'].includes(key))
-      .map(([key,label])=>[label,key==='lead'&&available('leads')?info('leads',v[key]):v[key]]))+stage+extra+
+      .map(([key,label])=>[label,recordFieldLabel(key,v[key])]))+stage+extra+
     '<div class="dialog-actions">'+contactActions(phone)+schedule+convert+
     (section==='staff'&&['Owner','Admin'].includes(actor.role)&&v.email?button('Set up staff login','staffLogin:'+id):'')+
     (section==='staff'&&available('payroll')?button('Advances & payments','staffPayments:'+id):'')+remove+edit+'</div>');
@@ -1168,10 +1454,15 @@ function clientChoices() {
 }
 
 function bookingForm(clientId='') {
+  const visits=active('salesVisits').filter(visit=>visit.values.status==='Completed' &&
+    !workspace.bookings.some(row=>!row.cancelledAt && row.salesVisitId===visit.id));
   formPanel('New booking','Select an available item and set up payment terms.',
     select('client','Client',clientChoices(),clientId,'Choose client')+
     (permitted(actor,'clients','add')?'<div>'+button('Add client','bookingClient')+'</div>':'')+
-    select('item','Available item',active('inventory').filter(item=>item.values.status==='Available').map(row=>[row.id,row.values.name]),'','Choose item')+
+    select('item','Available item',active('inventory').filter(item=>plotAvailable(item) || plotHold(item)?.actorId===actor.id).map(row=>[row.id,row.values.name]),'','Choose item')+
+    (visits.length ? select('salesVisit','Completed sales visit',visits.map(visit=>[
+      visit.id,visit.values.due+' · '+clientLabel(visit.values.client)+' · '+info('inventory',visit.values.item)
+    ]),'','No linked visit') : '')+
     input('price','Agreed price','','text','required inputmode="decimal"')+input('discount','Discount','0','text','inputmode="decimal"')+
     input('token','Token received','0','text','inputmode="decimal"')+select('cash','Token account',options.cash)+
     select('dealer','Dealer',choices('dealers'),'','Use item assignment')+
@@ -1180,6 +1471,14 @@ function bookingForm(clientId='') {
       const cmd=await command({...data,type:'book',price:cents(data.price),discount:cents(data.discount),token:cents(data.token),count:Number(data.count)});
       toast(workspace.approvals?.some(row=>row.id===cmd.id)?'Discount approval requested':'Booking saved');
     });
+  one('[name=salesVisit]',modal)?.addEventListener('change',event=>{
+    const visit=visits.find(row=>row.id===event.target.value);
+    if (!visit) return;
+    one('[name=client]',modal).value=visit.values.client;
+    const item=one('[name=item]',modal);
+    item.value=visit.values.item;
+    item.dispatchEvent(new Event('change'));
+  });
   one('[name=item]',modal)?.addEventListener('change',event=>{
     const found=active('inventory').find(row=>row.id===event.target.value);
     const field=one('[name=price]',modal);
@@ -1205,13 +1504,42 @@ function receiptForm(selected='') {
   }
 }
 
+function visitRequestsTable(manage=false) {
+  return sections((workspace.visitRequests ?? []).slice().reverse(),
+    ['Plot','Requested date','Note','Status',''],row=>tr(
+      html(info('inventory',row.item)),html(row.day),html(row.note || '—'),tag(row.status),
+      manage && row.status==='Pending' ? actionLink('Confirm','visitDecision:'+row.id+':Confirmed')+
+        ' '+actionLink('Decline','visitDecision:'+row.id+':Declined') :
+        manage && row.status==='Confirmed' ? (
+          row.whatsAppReminder?.key === String(row.decidedAt || 0)+':'+row.day
+            ? tag(row.whatsAppReminder.status==='Accepted'?'Accepted by WhatsApp':'Check WhatsApp Manager')
+            : actionLink('WhatsApp reminder','visitWhatsApp:'+row.id)) :
+        !manage && ['Pending','Confirmed'].includes(row.status) ? actionLink('Reschedule','rescheduleVisit:'+row.id) : ''));
+}
+
+function buyerPortal() {
+  return heading('Buyer Portal','View bookings, installments, receipts and shared documents.')+
+    '<section class="panel"><h2>My bookings</h2>'+
+    sections(workspace.bookings,['Plot','Booking date','Paid','Balance',''],row=>tr(
+      actionLink(info('inventory',row.item),'bookingDetail:'+row.id),html(row.date),
+      html(amount(row.paid)),html(amount(bookingBalance(row))),
+      !row.cancelledAt?actionLink('Request site visit','requestVisit:'+row.id):tag('Cancelled')))+'</section>'+
+    '<section class="panel"><h2>Receipts</h2>'+sections(workspace.payments,['Date','Amount',''],row=>tr(
+      html(row.date),html(amount(row.amount)),actionLink('Receipt PDF','receiptPdf:'+row.id)))+'</section>'+
+    '<section class="panel"><h2>Shared documents</h2>'+sections(active('documents'),['Name',''],row=>tr(
+      html(row.values.name),actionLink('Download','attachment:'+row.id)))+'</section>'+
+    '<section class="panel"><h2>My visit requests</h2>'+visitRequestsTable()+'</section>';
+}
+
 function bookingDetails(id) {
   const row=workspace.bookings.find(booking=>booking.id===id);
   if (!row) throw new Error('Booking unavailable');
   showDialog('Booking details',list([['Client',clientLabel(row.client)],['Item',info('inventory',row.item)],
     ['Sale price',amount(row.net)],['Paid',amount(row.paid)],['Balance',amount(bookingBalance(row))],
     ['Status',row.cancelledAt?'Cancelled':bookingBalance(row)===0?'Sold':'Booked']])+
-    '<h3>Installment schedule</h3>'+sections(scheduleBalances(row),['#','Due date','Amount','Paid','Balance'],
+    (row.salesVisitId && available('salesVisits') && active('salesVisits').some(visit=>visit.id===row.salesVisitId)
+      ? '<p>'+actionLink('View sales visit','details:salesVisits:'+row.salesVisitId)+'</p>' : '')+
+    dealChecklistPanel(row)+'<h3>Installment schedule</h3>'+sections(scheduleBalances(row),['#','Due date','Amount','Paid','Balance'],
       due=>tr(String(due.index),html(due.due),html(amount(due.amount+due.fee)),html(amount(due.paid)),html(amount(due.balance))))+
     '<div class="dialog-actions">'+(canExport('booking')?button('Schedule PDF','bookingPdf:'+id)+
       button('Agreement PDF','agreementPdf:'+id)+button('Quotation PDF','quotationPdf:'+id)+
@@ -1318,7 +1646,7 @@ function healthPage() {
       ['Queued',String(saved.queue.length)],['Rejected',String(rejected.length)],['Cloud revision',String(saved.base.revision)],
       ['Last sync result',onlineError||'Ready'],['Offline access until',displayDate(saved.leaseUntil)],
       ['Version','1.0'],['Local storage','Encrypted IndexedDB']])+
-    '<div class="head-actions">'+button('Check device storage','storage')+button('Devices','devices')+
+    '<div class="head-actions">'+button('Check device storage','storage')+button('Devices','devices')+button('Recover pending changes','recoverPending')+
     (installPrompt?button('Install app','install'):'')+(onlineError.includes('Sign in again')?button('Reconnect account','reconnect'):'')+'</div></section>'+
     '<section class="panel"><h2>Drive backups</h2><p class="muted">Backups stay in the private workspace folder.</p><div class="head-actions">'+
     (actor.role==='Owner'?button('Create backup','backup')+button('Browse backups','backups'):'')+
@@ -1338,6 +1666,7 @@ function alertsPage() {
   return heading('Gmail alerts','Configure scheduled installment and follow-up email.',button('Send test email','testEmail'))+
     '<section class="panel"><form id="alert-form" class="form-grid">'+select('enabled','Due and follow-up alerts',[['yes','Enabled'],['no','Disabled']],prefs.enabled===false?'no':'yes')+
     select('newLead','New lead email to Owner',[['no','Off'],['yes','On']],prefs.newLead?'yes':'no')+
+    select('plotMatches','New plot match email',[['no','Off'],['yes','On']],prefs.plotMatches?'yes':'no')+
     select('newFollowup','New follow-up email to Owner',[['no','Off'],['yes','On']],prefs.newFollowup?'yes':'no')+
     select('ownerFollowupDue','Due today email to Owner',[['no','Off'],['yes','On']],prefs.ownerFollowupDue?'yes':'no')+
     textarea('body','Installment email template',prefs.body||'Hello {client_name}, your installment of {amount} is due on {due_date}.')+
@@ -1363,14 +1692,24 @@ function platformPage() {
 }
 
 function page() {
+  if (route==='officePayments') return officeForecastPage();
   if (modules[route]?.fields) return collection(route);
   switch (route) {
-    case 'dashboard': return dashboard();
+    case 'dashboard': return actor.role==='Client' ? buyerPortal() : dashboard();
+    case 'visitRequests': return heading('Visit Requests','Review visit dates requested by buyers.',button('WhatsApp setup status','visitWhatsAppStatus'))+visitRequestsTable(true);
     case 'staffChat': return heading('Staff Chat','')+'<section id="staff-chat-page"></section>';
     case 'booking': return bookingsPage();
     case 'payments': return paymentsPage();
     case 'commissions': return commissionsPage();
     case 'finance': return financePage();
+    case 'dailyClose': return dailyClosePage();
+    case 'plotMatchAlerts': return heading('Plot Match Alerts','Match emails queued for your account.')+
+      sections(workspace.plotMatchAlerts ?? [],['Lead','Plot','Email status','Queued'],row=>tr(
+        actionLink(info('leads',row.leadId),'details:leads:'+row.leadId),
+        actionLink(info('inventory',row.plotId),'details:inventory:'+row.plotId),
+        tag(row.status),html(displayDate(row.at))));
+    case 'campaignAnalytics': return campaignAnalyticsPage();
+    case 'leadSources': return leadSourcesPage();
     case 'expenses': case 'purchases': case 'stock': case 'payroll': case 'reportViews': case 'approvals': return activityPage(route);
     case 'accounts': return accountsPage();
     case 'vouchers': return vouchersPage();
@@ -1481,13 +1820,13 @@ function searchDialog() {
     const q=query.value.trim().toLowerCase();
     const matches=Object.values(groups).flatMap(([,pages])=>pages).filter(available).filter(id=>!q||title(id).toLowerCase().includes(q))
       .map(id=>[title(id),id]);
-    if (q) for (const section of ['leads','clients','inventory','dealers']) {
+    if (q) for (const section of ['leads','clients','inventory','dealers','staff'].filter(available)) {
       for (const row of active(section).filter(row=>Object.entries(row.values).some(([key,value])=>
-        ['name','phone','location','category'].includes(key)&&value.toLowerCase().includes(q))).slice(0,8)) {
+        ['name','phone','email','location','category','plotNo','society','block'].includes(key)&&String(value??'').toLowerCase().includes(q))).slice(0,8)) {
         matches.push([row.values.name+' · '+title(section),'details:'+section+':'+row.id]);
       }
     }
-    if (q) for (const row of workspace.payments.filter(row=>row.id.toLowerCase().includes(q)).slice(0,6)) {
+    if (q && available('payments')) for (const row of workspace.payments.filter(row=>row.id.toLowerCase().includes(q)).slice(0,6)) {
       matches.push(['Receipt '+row.id.slice(0,8),'bookingDetail:'+row.booking]);
     }
     one('#search-results').innerHTML=matches.slice(0,35).map(([label,go])=>actionLink(label,go)).join('')||
@@ -1502,7 +1841,7 @@ async function membersDialog() {
   const rows=await api('members',{companyId:workspace.companyId});
   showDialog('Workspace users',sections(rows,['Email','Role','Access',''],row=>tr(html(row.email),tag(row.role),
     html(row.disabled?'Disabled':'Active'),row.role==='Owner'?'':actionLink('Edit','member:'+encodeURIComponent(row.email)+':'+row.role+
-      ':'+(row.disabled?'yes':'no'))))+ '<div class="dialog-actions">'+button('Invite user','member',true)+'</div>');
+      ':'+(row.disabled?'yes':'no')+':'+encodeURIComponent(row.clientId || '')+':'+encodeURIComponent(row.dealerId || ''))))+ '<div class="dialog-actions">'+button('Invite user','member',true)+'</div>');
 }
 
 function roleAccessPreview(role,disabled=false) {
@@ -1541,30 +1880,6 @@ function staffCodeDialog(email,result) {
   };
 }
 
-const staffPinField = () => input('code','Set a 6-digit staff code','','password',
-  'required minlength="6" maxlength="6" pattern="[0-9]{6}" inputmode="numeric" autocomplete="new-password"');
-
-function validateStaffPin(code) {
-  if (!/^\d{6}$/.test(code)) throw new Error('Enter exactly six digits');
-  if (/^(\d)\1{5}$/.test(code) || ['123456','654321','012345','543210'].includes(code)) {
-    throw new Error('Choose a less predictable staff code');
-  }
-}
-
-async function issueStaffCode(email,code) {
-  const companyId=workspace.companyId;
-  validateStaffPin(code);
-  const result=await api('issueStaffLoginCode',{email,companyId,code});
-  return workspace?.companyId===companyId ? result : null;
-}
-
-function staffPinForm(email) {
-  formPanel('Set staff sign-in code','Choose a six-digit code. It can be used once and expires in 24 hours.',
-    '<p class="wide">'+html(email)+'</p>'+staffPinField(),
-    ({code})=>issueStaffCode(email,code),
-    {label:'Save staff code',afterSave:result=>{if(result) staffCodeDialog(email,result);}});
-}
-
 async function staffLogin(id) {
   if(!['Owner','Admin'].includes(actor.role)) throw new Error('User management permission denied');
   const record=active('staff').find(row=>row.id===id);
@@ -1584,29 +1899,21 @@ async function staffLogin(id) {
   const existing=users.find(user=>user.email===email);
   if(existing) return showDialog('Staff login', '<p>'+html(email)+'</p><p>'+
     html(existing.disabled?'Access disabled. Manage it in Workspace users.':'Workspace access is active as '+existing.role+'.')+
-    '</p>'+roleAccessField(existing.role,existing.disabled,false)+
-    (!existing.disabled && !['Owner','Client','Dealer'].includes(existing.role) && (existing.role!=='Admin'||actor.role==='Owner') ?
-      button('Set 6-digit staff code','issueStaffCode:'+encodeURIComponent(email),true) : '')+button('Workspace users','membersList'));
-  formPanel('Set up staff login','Enable the staff account and choose the six-digit code you will give the staff member.',
+    '</p>'+roleAccessField(existing.role,existing.disabled,false)+button('Workspace users','membersList'));
+  formPanel('Set up staff login','Choose a role. The member can then create a password using their email.',
     '<p class="wide">'+html(email)+'</p>'+select('role','Staff role',['Sales Agent','Manager','Accountant','Viewer'],'Sales Agent')+
-    staffPinField()+roleAccessField('Sales Agent'),async ({role,code})=>{
-      validateStaffPin(code);
+    roleAccessField('Sales Agent'),async ({role})=>{
       await api('changeMember',{email,role,companyId,createOnly:true});
-      try {return await issueStaffCode(email,code);}
-      catch (error) {return {issueError:errorText(error)};}
-    },{label:'Enable staff login',afterSave:result=>{
-      if (result?.code) staffCodeDialog(email,result);
-      else if (result?.issueError) toast('Access enabled. Reopen Staff login to set the code. '+result.issueError);
-    }});
+    },{label:'Enable staff login'});
 }
 
-function memberForm(email='',role='Sales Agent',disabled='no') {
+function memberForm(email='',role='Sales Agent',disabled='no',clientId='',dealerId='') {
   formPanel(email?'Edit workspace access':'Invite a workspace user',
     'The member can sign in with the email address you enter here.',
     input('email','Email',email,'email','required')+select('role','Role',options.role,role)+
     select('disabled','Disable access',[['no','No'],['yes','Yes']],disabled)+
-    select('clientId','Client portal record',choices('clients'),'','Only for Client role')+
-    select('dealerId','Dealer profile',choices('dealers'),'','Only for Dealer role')+
+    select('clientId','Client portal record',choices('clients'),clientId,'Only for Client role')+
+    select('dealerId','Dealer profile',choices('dealers'),dealerId,'Only for Dealer role')+
     roleAccessField(role,disabled==='yes'),async data=>{
       await api('changeMember',{...data,disabled:data.disabled==='yes',companyId:workspace.companyId});
       toast('Workspace access saved');
@@ -1684,10 +1991,272 @@ async function phoneNotifications() {
     },{label:preferences?'Save phone notifications':'Enable phone notifications',afterSave:()=>toast('Phone notifications saved')});
 }
 
+const romanWords=new Map([
+  ['آج','aaj'],['کل','kal'],['صبح','subah'],['شام','shaam'],['بجے','baje'],['گھنٹے','ghante'],
+  ['کلائنٹ','client'],['کسٹمر','customer'],['پلاٹ','plot'],['گھر','ghar'],['وزٹ','visit'],
+  ['دورہ','daura'],['بکنگ','booking'],['فالو','follow'],['اپ','up'],['کال','call'],
+  ['فون','phone'],['بجٹ','budget'],['قیمت','qeemat'],['مرلہ','marla'],['مرلے','marlay'],
+  ['کنال','kanal'],['لاکھ','lakh'],['کروڑ','crore'],['ہزار','hazaar'],['روپے','rupay'],
+  ['پانچ','paanch'],['دو','do'],['تین','teen'],['چار','chaar'],['دس','das'],['بیس','bees'],
+  ['لاہور','Lahore'],['سینٹرل','Central'],['پارک','Park'],['ہاؤسنگ','Housing'],['سوسائٹی','society'],
+  ['فیروزپور','Ferozepur'],['روڈ','Road'],['بلاک','block'],['پروجیکٹ','project'],
+  ['نام','naam'],['نمبر','number'],['دکھانا','dikhana'],['دیکھنا','dekhna'],['دیکھنے','dekhnay'],
+  ['رابطہ','rabta'],['دوبارہ','dobara'],['بات','baat'],['کرنی','karni'],['کرنا','karna'],
+  ['کرے','karay'],['کریں','karein'],['کرےگا','karayga'],['چاہیے','chahiye'],['چاہتا','chahta'],
+  ['موجود','maujood'],['مناسب','munasib'],['خریدنا','khareedna'],['ادائیگی','adaigi'],
+  ['اور','aur'],['میں','mein'],['پر','par'],['سے','se'],['کو','ko'],['کا','ka'],['کی','ki'],['کے','ke'],
+  ['لیے','liye'],['والا','wala'],['والی','wali'],['نے','ne'],['ہے','hai'],['ہیں','hain'],
+  ['تھا','tha'],['تھی','thi'],['ہوگا','hoga'],['گا','ga'],['گی','gi'],['نہیں','nahi'],['میرا','mera']
+]);
+const romanLetters={
+  'ا':'a','آ':'aa','ب':'b','پ':'p','ت':'t','ٹ':'t','ث':'s','ج':'j','چ':'ch','ح':'h','خ':'kh',
+  'د':'d','ڈ':'d','ذ':'z','ر':'r','ڑ':'r','ز':'z','ژ':'zh','س':'s','ش':'sh','ص':'s','ض':'z',
+  'ط':'t','ظ':'z','ع':'a','غ':'gh','ف':'f','ق':'q','ک':'k','گ':'g','ل':'l','م':'m','ن':'n',
+  'ں':'n','و':'o','ؤ':'o','ہ':'h','ھ':'h','ء':"'",'ئ':'i','ی':'i','ے':'ay','ۃ':'t',
+  'َ':'a','ِ':'i','ُ':'u','ٰ':'a','ّ':'','ْ':'','ً':'an','ٍ':'in','ٌ':'un'
+};
+function romanUrdu(text) {
+  return text.normalize('NFKC').replace(/[كيىه]/g,char=>({'ك':'ک','ي':'ی','ى':'ی','ه':'ہ'})[char] ?? char)
+    .replace(/[\u0621-\u063A\u0641-\u064A\u064B-\u0652\u0670\u0679\u067E\u0686\u0688\u0691\u0698\u06A9\u06AF\u06BA\u06BE\u06C0-\u06C3\u06CC\u06D2\u06D3]+/g,
+      word=>romanWords.get(word) ?? Array.from(word,char=>romanLetters[char] ?? char).join(''))
+    .replace(/[۰-۹٠-٩]/g,char=>String(char.charCodeAt(0) & 15))
+    .replace(/[،؛؟۔]/g,char=>({'،':',','؛':';','؟':'?','۔':'.'})[char]);
+}
+
+function dictateNotes() {
+  const form=modal.querySelector('form');
+  const notes=form?.elements.namedItem('notes');
+  const status=form?.querySelector('[data-dictation-status]');
+  const button=form?.querySelector('[data-go="dictateNotes"]');
+  if (!notes || !status || !button || button.disabled) return;
+  const SpeechRecognition=window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRecognition) {
+    status.textContent='Voice entry is unavailable in this browser. You can type your notes below.';
+    return;
+  }
+  if (!confirm('Start Urdu dictation? Your browser may send audio to its speech recognition service.')) return;
+  const recognition=new SpeechRecognition();
+  recognition.lang='ur-PK';
+  recognition.interimResults=false;
+  const stop=()=>recognition.abort();
+  modal.addEventListener('close',stop,{once:true});
+  recognition.onresult=event=>{
+    if (!modal.open || !form.isConnected) return;
+    const words=event.results[0]?.[0]?.transcript?.trim();
+    if (!words) return;
+    notes.value=[notes.value,romanUrdu(words)].filter(Boolean).join(String.fromCharCode(10));
+    notes.dispatchEvent(new Event('input',{bubbles:true}));
+    status.textContent='Roman Urdu draft ready. Check spellings and names before saving.';
+  };
+  recognition.onerror=()=>{
+    status.textContent='Dictation could not transcribe your audio. Try again or type your notes.';
+  };
+  recognition.onend=()=>{
+    button.disabled=false;
+    modal.removeEventListener('close',stop);
+    if (status.textContent==='Listening…') status.textContent='No speech was captured.';
+  };
+  try {
+    recognition.start();
+    button.disabled=true;
+    status.textContent='Listening…';
+  } catch {
+    modal.removeEventListener('close',stop);
+    status.textContent='The microphone could not start.';
+  }
+}
+
+function showPlotShortlist(lead, preferences) {
+  const rows=matchingPlots(active('inventory'),preferences);
+  const shortlist=rows.slice(0,8);
+  const digits=String(lead.values.phone || '').replace(/\D/g,'').replace(/^00/,'');
+  const phone=digits.replace(/^0/,'92');
+  const hasPhone=/^[1-9]\d{6,14}$/.test(phone);
+  const introduction=rows.length>shortlist.length
+    ? '<p>Showing the first '+shortlist.length+' of '+rows.length+' matches.</p>' : '';
+  const footer=hasPhone
+    ? '<div class="dialog-actions"><a class="primary" data-share-plots target="_blank" rel="noopener noreferrer">Open WhatsApp draft</a></div>'
+    : '<p>Add a valid WhatsApp phone number to this lead to share the shortlist.</p>';
+  if (!showDialog('Matching plots',introduction+
+    sections(shortlist,['Share','Plot','Location','Price'],(row)=>tr(
+      '<input type="checkbox" data-share-index="'+shortlist.indexOf(row)+'" aria-label="'+html('Share '+row.values.name)+'" checked>',
+      actionLink(row.values.name,'details:inventory:'+row.id),
+      html([row.values.project,row.values.location].filter(Boolean).join(' · ') || '—'),
+      html(row.values.price || '—')))+(shortlist.length ? footer : ''))) return;
+  const link=one('[data-share-plots]',modal);
+  if (!link) return;
+  const boxes=[...modal.querySelectorAll('[data-share-index]')];
+  const refreshLink=()=>{
+    const plots=boxes.filter(box=>box.checked).map(box=>shortlist[Number(box.dataset.shareIndex)].values);
+    const lines=plots.map(v=>[v.name,v.size,v.project,v.location,v.price?'PKR '+v.price:''].filter(Boolean).join(' · '));
+    link.hidden=!lines.length;
+    if (lines.length) link.href='https://wa.me/'+phone+'?text='+encodeURIComponent('Available plots from '+workspace.name+'\n\n'+lines.join('\n'));
+    else link.removeAttribute('href');
+  };
+  boxes.forEach(box=>box.addEventListener('change',refreshLink));
+  refreshLink();
+}
+
+function recoverPendingChanges() {
+  const version = versionCounter;
+  const {email,id} = actor;
+  const companyId = workspace.companyId;
+  formPanel('Recover pending changes',
+    'Enter your previous CRM password to recover unsynced data saved on this device before a password reset.',
+    input('oldPassword','Previous CRM password','','password','required autocomplete="off"'),
+    async ({oldPassword}) => {
+      const backups = await getRecoveryVaults(email,companyId);
+      if (!backups.length) throw new Error('No recovery copies exist for this account on this device.');
+      const recovered = [];
+      for (const backup of backups) {
+        try {
+          const {data} = await unlock(oldPassword,backup);
+          if (data.actor?.id === id && data.actor.email === email && data.base?.companyId === companyId)
+            recovered.push({data,generation:backup.generation});
+        } catch { /* Other copies can use a different previous password. */ }
+      }
+      if (!recovered.length) throw new Error('This password did not unlock a recovery copy for your workspace.');
+      const operation = pendingSave.then(async () => {
+        while (writing && version === versionCounter) await new Promise(resolve=>setTimeout(resolve,20));
+        if (version !== versionCounter || !key || saved.revoked) throw new Error('Reopen the workspace before recovering changes.');
+        if (Date.now() > saved.leaseUntil) throw new Error('Reconnect to verify access first.');
+        const used = new Set(saved.recoveredVaults || []);
+        const sources = recovered.filter(copy => !used.has(copy.generation));
+        const queue = new Map(saved.queue.map(item=>[item.id,item]));
+        const messages = new Map((saved.staffChatOutbox || []).map(item=>[item.messageId,item]));
+        for (const {data,generation:sourceGeneration} of sources) {
+          for (const cmd of data.queue || []) {
+            if (cmd.companyId === companyId && !queue.has(cmd.id)) queue.set(cmd.id,cmd);
+          }
+          if (canOpenStaffChat()) {
+            for (const item of data.staffChatOutbox || []) {
+              if (!messages.has(item.messageId)) messages.set(item.messageId,item);
+            }
+          } else if (data.staffChatOutbox?.length) {
+            throw new Error('This copy contains chat messages. Chat access must be restored before recovering it.');
+          }
+          used.add(sourceGeneration);
+        }
+        if (messages.size > 100) throw new Error('Send current queued chat messages before recovering more.');
+        writing = true;
+        try {
+          await commit({...saved,queue:[...queue.values()],staffChatOutbox:[...messages.values()],
+            recoveredVaults:[...used]});
+          project();
+        } finally {writing = false;}
+        return sources.length;
+      });
+      pendingSave = operation.catch(()=>{});
+      return operation;
+    },{label:'Recover pending changes',afterSave:count=>{
+      toast(count ? 'Recovered pending changes. Sync will check them against the workspace.' : 'These copies were already recovered.');
+      void sync(true);
+    }});
+}
+
 async function action(raw) {
   if (raw === 'staffChat') return navigation('staffChat');
-  const [verb,first,second,third]=raw.split(':');
-  if (verb==='issueStaffCode') return staffPinForm(decodeURIComponent(first));
+  const [verb,first,second,third,fourth,fifth]=raw.split(':');
+  if (verb==='rescheduleVisit') {
+    const row=(workspace.visitRequests || []).find(item=>item.id===first && ['Pending','Confirmed'].includes(item.status));
+    if (actor.role!=='Client' || !row) throw new Error('Visit unavailable');
+    return formPanel('Reschedule visit','The office will review your new date.',
+      input('day','Preferred date',row.day,'date','required')+textarea('note','Note (optional)',row.note || ''),
+      async data=>command({type:'rescheduleVisit',visitId:row.id,day:data.day,note:data.note,expectedDay:row.day,expectedStatus:row.status}),
+      {label:'Request new date'});
+  }
+  if (verb==='requestVisit') {
+    if (actor.role!=='Client' || !workspace.bookings.some(row=>row.id===first && !row.cancelledAt)) {
+      throw new Error('Booking unavailable');
+    }
+    return formPanel('Request a site visit','The office will review your requested date.',
+      input('day','Preferred date',today(),'date','required')+textarea('note','Note (optional)'),
+      async data=>command({type:'requestVisit',booking:first,day:data.day,note:data.note}),
+      {label:'Request visit'});
+  }
+  if (verb==='visitWhatsAppStatus') {
+    if (!available('visitRequests')) throw new Error('Visit reminder permission denied');
+    const result = await api('visitWhatsAppStatus',{companyId:workspace.companyId});
+    return showDialog('WhatsApp setup status',
+      '<p>'+html(result.configured?'Cloud API settings are present. Check acceptance with a test buyer.':'Cloud API settings are incomplete for this workspace.')+
+      '</p><p>Workspace ID <code>'+html(result.companyId)+'</code></p>');
+  }
+  if (verb==='visitWhatsApp') {
+    if (!available('visitRequests')) throw new Error('Visit reminder permission denied');
+    const visit=(workspace.visitRequests || []).find(row=>row.id===first && row.status==='Confirmed');
+    if (!visit) throw new Error('Confirmed visit unavailable');
+    const companyId=workspace.companyId;
+    return formPanel('Send WhatsApp reminder','Send the approved template to the mobile number on this buyer’s CRM record.',
+      '<label><input type="checkbox" name="consentConfirmed" required> The buyer agreed to WhatsApp visit reminders</label>',
+      async data=>{
+        await api('visitWhatsAppSend',{companyId,visitId:visit.id,day:visit.day,decidedAt:visit.decidedAt,consentConfirmed:data.consentConfirmed==='on'});
+      },{label:'Send reminder',afterSave:()=>{toast('Accepted by WhatsApp. Delivery has not been confirmed.');void sync(true);}});
+  }
+  if (verb==='visitDecision') {
+    if (!available('visitRequests')) throw new Error('Visit approval permission denied');
+    if (!confirm(second==='Confirmed'?'Confirm this visit date?':'Decline this visit request?')) return;
+    await command({type:'decideVisit',visitId:first,status:second});
+    return render();
+  }
+  if (verb==='enquiryWhatsApp') {
+    if (!available('enquiries') || !permitted(actor,'enquiries','edit')) throw new Error('Enquiry permission denied');
+    const row=active('enquiries').find(item=>item.id===first);
+    const phone=String(row?.values.phone || '').replace(/\D/g,'').replace(/^00/,'').replace(/^0/,'92');
+    if (!/^[1-9]\d{6,14}$/.test(phone)) throw new Error('Enter a valid WhatsApp number on the enquiry');
+    if (!showDialog('Draft WhatsApp reply','<p>Edit the message, then open WhatsApp to send it.</p>'+
+      textarea('draft','Message','Assalam-o-alaikum '+row.values.name+', ')+
+      '<div class="dialog-actions"><a class="primary" data-whatsapp-draft target="_blank" rel="noopener noreferrer">Open WhatsApp draft</a></div>')) return;
+    const field=one('[name="draft"]',modal);
+    const link=one('[data-whatsapp-draft]',modal);
+    const update=()=>{link.href='https://wa.me/'+phone+'?text='+encodeURIComponent(field.value.trim());};
+    field.addEventListener('input',update);
+    update();
+    return;
+  }
+  if (verb==='enquiryMessage') {
+    if (!available('enquiries') || !permitted(actor,'enquiries','edit') ||
+        !active('enquiries').some(row=>row.id===first)) throw new Error('Enquiry permission denied');
+    return formPanel('Log enquiry message','Records the message for office staff.',
+      select('direction','Direction',['Inbound','Outbound','Internal note'],'Inbound')+
+      select('channel','Channel',['WhatsApp','Email','Phone','Website','Other'],'WhatsApp')+
+      textarea('body','Message'),async data=>{
+        await command({type:'addEnquiryMessage',recordId:first,...data});
+      },{label:'Save message',afterSave:()=>recordDetail('enquiries',first)});
+  }
+  if (['importBank','matchBank','submitClose','decideClose'].includes(verb)) return financeReviewDialog(verb,first?decodeURIComponent(first):first,second);
+  if (verb==='sourceDetails' && route==='leadSources' && available('leadSources')) {
+    selectedSource=decodeURIComponent(first);
+    return render({preserve:true});
+  }
+  if (verb==='dictateNotes') return dictateNotes();
+  if (['plotMatches','savedPlotMatches'].includes(verb)) {
+    if (!available('leads') || !available('inventory')) throw new Error('Inventory permission denied');
+    const lead=active('leads').find(row=>row.id===first);
+    if (!lead) throw new Error('Lead unavailable');
+    if (verb==='savedPlotMatches') return showPlotShortlist(lead,{budget:lead.values.budget,
+      size:lead.values.desiredSize,society:lead.values.desiredSociety,block:lead.values.desiredBlock});
+    formPanel('Find matching plots','Search available plots by budget, size and location.',
+      input('budget','Maximum budget',lead.values.budget || '','number','min="0" step="0.01"')+
+      input('size','Size',lead.values.desiredSize || '')+
+      input('society','Society / project',lead.values.desiredSociety || '')+
+      input('block','Block / location',lead.values.desiredBlock || ''),async data=>data,
+      {label:'Find plots',afterSave:data=>showPlotShortlist(lead,data)});
+    return;
+  }
+  if (verb==='enquiryHistory') {filter=filter==='converted'?'':'converted';render();return;}
+  if (verb==='convertEnquiry') {
+    if (!confirm('Transfer this enquiry and retain its history?')) return;
+    await command({type:'convertEnquiry',recordId:first,destination:second});
+    closeDialog(true);
+    render();
+    toast('Transfer saved');
+    return;
+  }
+  if (verb==='dashboardClose' && available('dailyClose') && /^\d{4}-\d{2}-\d{2}$/.test(first)) {
+    closingDate=first;
+    return navigation('dailyClose');
+  }
+  if (verb==='recoverPending') return recoverPendingChanges();
   if (verb==='companyCommission') {
     navigation('company');
     one('#commission-controls')?.scrollIntoView({block:'nearest'});
@@ -1750,10 +2319,22 @@ async function action(raw) {
     render({preserve:true});
     return;
   }
-  if (verb==='new') return recordForm(first);
+  if (verb==='new') return recordForm(first,undefined,first==='attendance'?{due:attendanceDate || today()}:first==='homeExpenses'?{due:today()}:{});
   if (verb==='edit') return recordForm(first,active(first).find(row=>row.id===second));
   if (verb==='details') return recordDetail(first,second);
   if (verb==='pdf'||verb==='csv'||verb==='xlsx') return exportList(first,verb);
+  if (verb==='printReceipt') {
+    if (!canExport('payments')) throw new Error('Export permission denied');
+    const row=workspace.payments.find(payment=>payment.id===first);
+    if (!row) throw new Error('Receipt unavailable');
+    const booking=workspace.bookings.find(item=>item.id===row.booking);
+    return showDialog('Print receipt','<article class="print-receipt"><h2>'+html(workspace.name)+'</h2>'+
+      '<h3>Payment receipt</h3>'+list([['Receipt',row.id],['Date',row.date],
+      ['Client',info('clients',booking?.client)],['Property',info('inventory',booking?.item)],
+      ['Amount',amount(row.amount)],['Account',row.account]])+'</article>'+
+      '<div class="dialog-actions">'+button('Print','printCurrentReceipt',true)+'</div>');
+  }
+  if (verb==='printCurrentReceipt' && one('.print-receipt',modal)) {window.print();return;}
   if (['receiptPdf','bookingPdf','agreementPdf','voucherPdf','quotationPdf','invoicePdf'].includes(verb)) return detailExport(verb,first);
   if (verb==='delete'||verb==='restore') {
     if (verb==='delete'&&!confirm('Move this record to the recycle bin?')) return;
@@ -1762,8 +2343,9 @@ async function action(raw) {
     return;
   }
   if (verb==='attachment') {
-    const row=active('documents').find(item=>item.id===first);
-    if (!row) throw new Error('Attachment unavailable');
+    const section=second || 'documents';
+    const row=available(section) && active(section).find(item=>item.id===first);
+    if (!row?.values.attachment) throw new Error('Attachment unavailable');
     const {file,ext}=safeAttachment(row.values.attachment);
     return download(row.values.name.replace(/[^a-z0-9]+/gi,'-')+'.'+ext,file);
   }
@@ -1793,11 +2375,53 @@ async function action(raw) {
         [amount(row.amount),amount(row.paid),amount(row.status==='Cancelled'?0:row.amount-row.paid),row.status])]);
   }
   if (verb==='import') return importForm(first);
+  if (verb==='holdPlot' || verb==='releasePlot') {
+    if (!navigator.onLine || !session) throw new Error('Connect and sign in to request a hold change');
+    if (saved.queue.some(cmd=>cmd.item===first && ['holdPlot','releasePlot'].includes(cmd.type))) {
+      throw new Error('A hold change is already waiting for confirmation');
+    }
+    if (verb==='releasePlot') {
+      if (!confirm('Release this plot hold?')) return;
+      await command({type:verb,item:first,holdId:second});
+      closeDialog(true);
+      render();
+      return toast('Release requested. Check sync for confirmation.');
+    }
+    return formPanel('Hold plot','The timer starts when the server accepts the request.',
+      select('minutes','Duration in minutes',['15','30','60'],'30'),async data=>{
+        await command({type:verb,item:first,minutes:Number(data.minutes)});
+        toast('Hold requested. Check sync for confirmation.');
+      },{label:'Request hold'});
+  }
+  if (verb==='dealFileFor') return recordForm('dealFiles',null,{booking:first});
+  if (verb==='officeReview') {
+    const row=active(first).find(item=>item.id===second);
+    if (!row || !permitted(actor,first,'approve')) throw new Error('Review permission denied');
+    await command({type:'reviewOfficeRecord',section:first,recordId:second,baseVersion:row.version,approved:!isReviewed(row)});
+    return recordDetail(first,second);
+  }
+  if (verb==='payslip') return payslip(first);
+  if (verb==='settleAdvance') {
+    const row=workspace.payroll.find(entry=>entry.id===first && entry.kind==='Office advance');
+    if (!row || !permitted(actor,'payroll','add')) throw new Error('Office advance unavailable');
+    return formPanel('Settle office advance',staffPayName(row.employee)+' · '+row.memo,
+      select('kind','Settlement type',['Office expense settlement','Office cash returned'])+
+      input('amount','Amount','','text','required inputmode="decimal"')+
+      select('cash','Account for cash returned',options.cash)+input('date','Posting date',today(),'date','required')+
+      input('memo','Expense receipt or cash return reference','','text','required'),async data=>{
+        await command({...data,type:'payroll',employee:row.employee,advanceId:row.id,amount:cents(data.amount)});
+        toast('Settlement recorded');
+      });
+  }
   if (verb==='plotMap') {
     const projects=Map.groupBy(active('inventory'),row=>row.values.project||'Unassigned project');
     return showDialog('Project plot map',[...projects].map(([project,rows])=>'<h3>'+html(project)+'</h3>'+
+      active('verifiedMaps').filter(row=>isReviewed(row) && row.values.project.trim().toLowerCase()===project.trim().toLowerCase())
+        .map(row=>'<p>'+actionLink(row.values.name,'details:verifiedMaps:'+row.id)+'</p>').join('')+
       '<div class="plot-map">'+rows.map(row=>'<button class="secondary" data-go="details:inventory:'+row.id+'">'+
-        html(row.values.name)+' '+tag(row.values.status)+'</button>').join('')+'</div>').join('')||
+        html(row.values.name)+' '+(plotHold(row)
+          ?'<span data-hold-expires="'+plotHold(row).expiresAt+'">'+tag(plotStatus(row))+'</span>'
+          :tag(plotStatus(row)))+'</button>').join('')+'</div>').join('')||
       '<p class="muted">Add inventory with a project name to create a map.</p>');
   }
   if (verb==='galleryPhoto') return formPanel('Add inventory photo','Photos are compressed on this device and saved for offline viewing.',
@@ -1858,10 +2482,12 @@ async function action(raw) {
     (verb==='payPurchase'?input('amount','Payment amount','','text','required')+select('cash','Payment account',options.cash):''),
     async data=>{await command({...data,type:verb,purchase:first,amount:cents(data.amount)});toast('Purchase order updated');});
   if (verb==='payroll') return formPanel('Staff payment','Post a salary, commission, advance or recovery.',
-    select('employee','Staff member',choices('staff'),payrollEmployee,'Choose staff member')+select('kind','Type',['Salary','Advance','Recovery','Commission'])+
+    select('employee','Staff member',choices('staff'),payrollEmployee,'Choose staff member')+select('kind','Type',['Salary','Advance','Recovery','Commission','Office advance'])+
+    input('deduction','Salary advance deduction','0','text','inputmode="decimal"')+
+    input('memo','Payment reference or office advance purpose')+
     input('amount','Amount','','text','required inputmode="decimal"')+select('cash','Cash or bank account',options.cash)+
     input('date','Posting date',today(),'date','required'),async data=>{
-      await command({...data,type:'payroll',amount:cents(data.amount)});toast('Staff payment posted');
+      await command({...data,type:'payroll',amount:cents(data.amount),deduction:cents(data.deduction)});toast('Staff payment posted');
     });
   if (verb==='saveReport') return formPanel('Save report view','Preserve your selected financial report dates.',
     input('name','Report name','','text','required')+input('from','From date',reportFrom,'date')+
@@ -1930,7 +2556,7 @@ async function action(raw) {
     payrollEmployee=first;
     return navigation('payroll');
   }
-  if (verb==='member') return memberForm(first?decodeURIComponent(first):'',second,third);
+  if (verb==='member') return memberForm(first?decodeURIComponent(first):'',second,third,decodeURIComponent(fourth || ''),decodeURIComponent(fifth || ''));
   if (verb==='membersList') return membersDialog();
   if (verb==='billingPayment') return formPanel('Submit manual payment','Enter the payment reference and attach proof.',
     select('plan','Requested plan',['Basic','Pro','Enterprise'])+select('method','Payment method',['JazzCash','Easypaisa','Bank transfer'])+
@@ -2073,17 +2699,22 @@ async function action(raw) {
   if (verb==='dashboardList') {
     if (!available(first)) throw new Error('Record permission denied');
     const stats=totals();
+    if (first==='enquiries') return showDialog('Unanswered enquiries',
+      sections(active('enquiries').filter(isUnansweredEnquiry),['Contact','Source'],row=>
+        tr(actionLink(row.values.name,'details:enquiries:'+row.id),html(row.values.source))));
+    if (first==='followups') return showDialog('Due follow-ups',
+      followupCards(active('followups').filter(row=>['Today','Overdue'].includes(followupTiming(row)))));
     if (first==='booking') {
       const rows=second==='current'?workspace.bookings.filter(entry=>bookingBalance(entry)>0):stats.bookings;
       return showDialog(second==='current'?'Current outstanding':'Bookings in this date range',
         sections(rows,['Client','Property','Date','Balance'],entry=>tr(actionLink(clientLabel(entry.client),'bookingDetail:'+entry.id),html(info('inventory',entry.item)),html(entry.date),html(amount(bookingBalance(entry))))));
     }
-    if (first==='payments') return showDialog('Receipts in this date range',sections(stats.receipts,['Client','Date','Amount'],entry=>{
+    if (first==='payments') return showDialog(second==='today'?'Today’s receipts':'Receipts in this date range',sections(second==='today'?workspace.payments.filter(row=>row.date===today()):stats.receipts,['Client','Date','Amount'],entry=>{
       const booking=workspace.bookings.find(item=>item.id===entry.booking);
       return tr(actionLink(clientLabel(booking?.client),'bookingDetail:'+entry.booking),html(entry.date),html(amount(entry.amount)));
     }));
     if (first==='leads') return showDialog('Leads in this date range',peopleCards('leads',stats.leads));
-    if (first==='inventory') return showDialog('Current available properties',inventoryCards(active('inventory').filter(entry=>entry.values.status==='Available')));
+    if (first==='inventory') return showDialog((second || 'Available')+' properties',inventoryCards(active('inventory').filter(row=>plotStatus(row)===(second || 'Available'))));
   }
   if (verb==='followupDone') {
     const row=active('followups').find(item=>item.id===first);
@@ -2147,8 +2778,13 @@ async function action(raw) {
   if (Object.hasOwn(labels,verb)||Object.hasOwn(modules,verb)||verb==='dashboard') return navigation(verb);
 }
 
+function installControl() {
+  return isStandaloneApp() ? '' : '<button class="install-corner" type="button" data-go="install" aria-label="Install Asaas">'+
+    svg('download')+'<span>Install App</span></button>';
+}
+
 function authView(mode,message='') {
-  staffChat.reset();
+  staffChat?.reset();
   themeApply({});
   const signedOut = mode === 'signin';
   const recovering = signedOut && resetPasswordMode;
@@ -2166,14 +2802,14 @@ function authView(mode,message='') {
   const title = mode==='choose' ? 'Choose a workspace' : mode==='resetPassword' ? 'Set your password' :
     recovering ? (signupMode ? 'Create account' : 'Verify your email') : 'Welcome back';
   app.innerHTML='<main id="main" class="auth"><section class="auth-card"><div class="auth-brand">'+
-    '<img alt="" src="'+appIcon+'"><div><b>'+html(appName)+'</b></div></div>'+
+    installControl()+'<img alt="" src="'+appIcon+'"><div><b>'+html(appName)+'</b></div></div>'+
     '<div class="auth-content"><h1>'+title+'</h1>'+
     '<form id="auth-form" data-mode="'+mode+'">'+inputs+
     '<p class="form-error" id="auth-error" role="alert" '+(message?'':'hidden')+'>'+html(message)+'</p>'+
     '<button class="primary" type="submit">'+primary+'</button></form>'+
+    (signedOut&&!recovering?'<button class="text-button" type="button" id="create-account">Create account</button>':'')+
     (signedOut&&!recovering?'<button class="text-button" type="button" id="forgot-password">Forgot password?</button>':'')+
     (recovering || mode==='resetPassword'?'<button class="text-button" type="button" data-go="accountLogin">Back to login</button>':'')+
-    (!isStandaloneApp()?'<button class="secondary" type="button" data-go="install">Install app</button>':'')+
     '</div></section></main>';
 
 }
@@ -2181,7 +2817,7 @@ function authError(message) {
   const target=one('#auth-error');
   if (target) {target.textContent=message;target.hidden=false;}
 }
-async function signedIn(result) {
+async function signedIn(result,initialWorkspace) {
   session=result;
   workspaceChoices=result.workspaces;
   if (!workspaceChoices.length) {
@@ -2189,33 +2825,47 @@ async function signedIn(result) {
     throw new Error('Ask your company owner to add this email to a workspace.');
   }
   if (resetPasswordMode) return authView('resetPassword');
-  if (workspaceChoices.length===1) return enroll(workspaceChoices[0].id);
+  if (workspaceChoices.length===1) return enroll(workspaceChoices[0].id,initialWorkspace);
   authView('choose');
 }
 
-async function enroll(id) {
+async function enroll(id,initialWorkspace) {
   if (!workspaceChoices.some(choice=>choice.id===id) || !loginPassword) throw new Error('Choose a workspace and log in again.');
   const verified = session;
   selectPasswordVault(verified.email,id);
   const vault = await getVault();
-  let previous;
+  let previous, nextKey;
+  let keepPrevious = false;
   if (vault) {
-    try {previous=(await unlock(loginPassword,vault)).data;}
-    catch {throw new Error('The saved workspace uses your previous password. Use it to recover pending changes before switching passwords.');}
-    if (previous.actor.email!==verified.email || previous.base.companyId!==id) throw new Error('Saved workspace identity changed.');
+    try {({data:previous,key:nextKey}=await unlock(loginPassword,vault));}
+    catch {keepPrevious = true;}
+    if (previous && (previous.actor.email!==verified.email || previous.base.companyId!==id)) throw new Error('Saved workspace identity changed.');
   }
   const deviceId=previous?.deviceId || crypto.randomUUID();
-  const result=await api('sync',{companyId:id,deviceId,revision:-1,commands:[]},verified.token);
-  if (!result.workspace) throw new Error('Workspace could not be loaded');
-  const local={...previous,base:result.workspace,actor:result.actor,access:result.access,session:verified,deviceId,
+  const nextSalt=(!keepPrevious && vault?.salt) || crypto.getRandomValues(new Uint8Array(16));
+  const cached=previous && !previous.revoked && typeof previous.access==='string' &&
+    Number.isSafeInteger(previous.base.revision) && previous.base.revision>=0 ? previous : null;
+  const load=(revision,access)=>api('sync',{companyId:id,deviceId,revision,access,commands:[]},verified.token);
+  const preload=initialWorkspace?.companyId===id ? initialWorkspace.snapshot : null;
+  const reusable=preload?.workspace || (cached && initialWorkspace?.revision===cached.base.revision &&
+    initialWorkspace.access===cached.access && preload?.actor?.id===cached.actor.id && preload.access===cached.access);
+  let [result, derivedKey]=await Promise.all([
+    reusable ? preload : load(cached?.base.revision ?? -1,cached?.access),
+    nextKey || makeKey(loginPassword,nextSalt)
+  ]);
+  if (!result.workspace && (!cached || result.actor?.id!==cached.actor.id || result.access!==cached.access)) {
+    result=await load(-1);
+    if (!result.workspace) throw new Error('Workspace could not be loaded');
+  }
+  const base=result.workspace ?? cached.base;
+  const local={...previous,base,actor:result.actor,access:result.access,session:verified,deviceId,
     queue:previous?.queue || [],staffChatOutbox:previous?.staffChatOutbox || [],failures:previous?.failures || [],
     revoked:false,leaseUntil:result.serverAt+7*86400000};
-  const nextSalt=vault?.salt || crypto.getRandomValues(new Uint8Array(16));
-  const nextKey=await makeKey(loginPassword,nextSalt);
-  const nextGeneration=await seal(nextKey,nextSalt,local,vault?.generation);
-  salt=nextSalt;key=nextKey;generation=nextGeneration;saved=local;
+  const nextGeneration=await seal(derivedKey,nextSalt,local,vault?.generation,undefined,keepPrevious);
+  salt=nextSalt;key=derivedKey;generation=nextGeneration;saved=local;
+  rememberLoginWorkspace(local);
   loginPassword=undefined;
-  enter();
+  enter({fresh:true});
 }
 
 async function initialize() {
@@ -2266,7 +2916,7 @@ async function useDeviceUnlock(button,automatic=false) {
   }
 }
 
-function enter() {
+function enter({fresh=false}={}) {
   actor=saved.actor;
   session=saved.session;
   openedAt=Date.now();
@@ -2288,7 +2938,7 @@ function enter() {
   route=route||'dashboard';
   history.replaceState({section:route},'',route==='dashboard'?location.pathname:'#'+route);
   render();
-  if (navigator.onLine) void sync(true);
+  if (navigator.onLine && (!fresh || saved.queue.length)) void sync(true);
 }
 
 document.addEventListener('submit',async event=>{
@@ -2297,6 +2947,7 @@ document.addEventListener('submit',async event=>{
   event.preventDefault();
   const submit=one('button[type=submit],button.primary',form);
   if (submit?.disabled) return;
+  const originalLabel=submit?.textContent;
   if (submit) submit.disabled=true;
   const data=Object.fromEntries(new FormData(form));
   try {
@@ -2327,7 +2978,7 @@ document.addEventListener('submit',async event=>{
     }
     if (form.id==='alert-form') {
       await command({type:'settings',name:workspace.name,currency:workspace.currency,discountThreshold:workspace.settings.discountThreshold,
-        alerts:{enabled:data.enabled==='yes',body:data.body,newLead:data.newLead==='yes',newFollowup:data.newFollowup==='yes',ownerFollowupDue:data.ownerFollowupDue==='yes'}});
+        alerts:{enabled:data.enabled==='yes',body:data.body,newLead:data.newLead==='yes',plotMatches:data.plotMatches==='yes',newFollowup:data.newFollowup==='yes',ownerFollowupDue:data.ownerFollowupDue==='yes'}});
       render();return toast('Alert settings saved');
     }
     if (form.dataset.mode==='signin') {
@@ -2340,9 +2991,12 @@ document.addEventListener('submit',async event=>{
         }
         return;
       }
-      const account = await api('password',{email:authEmail,password:data.password},null);
+      if (submit) submit.textContent='Checking password…';
+      const {initialWorkspace,...account}=await api('password',{email:authEmail,password:data.password,
+        openWorkspace:true,workspaceHint:loginWorkspaceHint()},null);
       loginPassword = data.password;
-      await signedIn(account);
+      if (submit) submit.textContent='Opening workspace…';
+      await signedIn(account,initialWorkspace);
     } else if (form.dataset.mode==='resetPassword') {
       const profile = signupMode ? {fullName:data.fullName,dob:data.dob} : undefined;
       await api('setPassword',{password:data.password,profile});
@@ -2351,15 +3005,18 @@ document.addEventListener('submit',async event=>{
       if (workspaceChoices.length===1) await enroll(workspaceChoices[0].id);
       else authView('choose');
     } else if (form.dataset.mode==='choose') {
+      if (submit) submit.textContent='Opening workspace…';
       await enroll(data.company);
     }
   } catch (error) {
     if (form.id==='auth-form') authError(errorText(error)); else toast(errorText(error));
-  } finally {if (submit) submit.disabled=false;}
+  } finally {
+    if (submit) {submit.disabled=false;submit.textContent=originalLabel;}
+  }
 });
 
 document.addEventListener('click',event=>{
-  const target=event.target.closest('[data-go],#change-email,#cancel-reconnect,#password-mode,#forgot-password,#staff-code-mode');
+  const target=event.target.closest('[data-go],#change-email,#cancel-reconnect,#password-mode,#forgot-password,#create-account,#staff-code-mode');
   if (!target) return;
   if (target.id==='staff-code-mode') {
     authEmail=one('[name=email]')?.value ?? authEmail;
@@ -2367,9 +3024,9 @@ document.addEventListener('click',event=>{
     resetPasswordMode=passwordMode=emailRequested=false;
     authView('signin');return;
   }
-  if (target.id==='forgot-password') {
+  if (target.id==='forgot-password' || target.id==='create-account') {
     authEmail=one('[name=email]')?.value ?? authEmail;
-    signupMode=false;resetPasswordMode=true;passwordMode=false;emailRequested=false;
+    signupMode=target.id==='create-account';resetPasswordMode=true;passwordMode=false;emailRequested=false;
     authView('signin');return;
   }
   if (target.id==='password-mode') {
@@ -2425,6 +3082,9 @@ document.addEventListener('input',event=>{
   }
 });
 document.addEventListener('change',event=>{
+  if (event.target.name==='payrollMonth') {payrollMonth=event.target.value;return render({preserve:true});}
+  if (event.target.name==='sourceFrom') {sourceFrom=event.target.value;return render({preserve:true});}
+  if (event.target.name==='sourceTo') {sourceTo=event.target.value;return render({preserve:true});}
   if (event.target.name==='payrollEmployee'||event.target.name==='payrollKind') {
     if(event.target.name==='payrollEmployee') payrollEmployee=event.target.value;
     else payrollKind=event.target.value;
@@ -2436,6 +3096,10 @@ document.addEventListener('change',event=>{
     const preview=one('.role-access-preview',roleForm);
     if(preview) preview.innerHTML=roleAccessPreview(roleForm.elements.role.value,roleForm.elements.disabled?.value==='yes');
   }
+  if (target.name==='closingDate') {closingDate=target.value;render({preserve:true});return;}
+  if (target.name==='attendanceMonth') {attendanceMonth=target.value;render({preserve:true});return;}
+  if (target.name==='attendanceDate') {attendanceDate=target.value;render({preserve:true});return;}
+  if (target.name==='homeExpenseMonth') {homeExpenseMonth=target.value;render({preserve:true});return;}
   if (target.id==='status-filter') {statusFilter=target.value;render({preserve:true});}
   if (target.id==='sort-filter') {sort=target.value;render({preserve:true});}
   if (target.id==='stage-change') void moveStage(target.dataset.id,target.value).catch(error=>toast(errorText(error)));
@@ -2497,8 +3161,7 @@ async function requestInstall() {
 window.addEventListener('beforeinstallprompt',event=>{event.preventDefault();installPrompt=event;});
 window.addEventListener('appinstalled',()=>{
   installPrompt=null;
-  const authInstall=one('.auth-card [data-go="install"]');
-  if (authInstall) authInstall.hidden=true;
+  document.querySelectorAll('.install-corner').forEach(button=>{button.hidden=true;});
 });
 for (const name of ['pointerdown','keydown','touchstart']) window.addEventListener(name,()=>{activityAt=Date.now();},{passive:true});
 document.addEventListener('keydown',event=>{
@@ -2510,8 +3173,18 @@ let syncTick=0;
 setInterval(()=>{
   if (!key||!workspace) return;
   const now=Date.now();
+  if (holdRefreshAt && now>=holdRefreshAt) {
+    holdRefreshAt=0;
+    if (!modal.open) render({preserve:true});
+    for (const badge of modal.querySelectorAll('[data-hold-expires]')) {
+      const expires=Number(badge.dataset.holdExpires);
+      if (expires<=now) {
+        badge.outerHTML=tag('Available');
+      } else if (!holdRefreshAt || expires<holdRefreshAt) holdRefreshAt=expires;
+    }
+  }
   const clock = one('[data-dashboard-clock]');
-  if (clock) {
+  if (clock && !document.hidden) {
     const {date,time,prefix,name} = dashboardClock(new Date(now));
     clock.textContent = time;
     one('[data-dashboard-date]').textContent = date;
@@ -2667,6 +3340,82 @@ async function scanDialog() {
   requestAnimationFrame(frame);
 }
 
+let closingDate='';
+function financeReviewDialog(action,id,decision) {
+  if (!available('dailyClose') || !['Owner','Admin','Accountant'].includes(actor.role)) throw new Error('Finance review permission denied');
+  if (action==='importBank') return formPanel('Import bank credits',
+    'Paste up to 100 CSV rows with columns Date,Reference,Amount. Use YYYY-MM-DD and an amount without commas.',
+    textarea('rows','Bank credits'),async data=>{
+      const lines=data.rows.trim().split(/\r?\n/).filter(line=>line.trim());
+      if (/^date,reference,amount$/i.test(lines[0]?.trim())) lines.shift();
+      const rows=lines.map((line,index)=>{
+        const columns=line.split(',').map(value=>value.trim());
+        if (columns.length!==3) throw new Error('Expected Date,Reference,Amount on row '+(index+1));
+        return {date:columns[0],ref:columns[1],amount:cents(columns[2])};
+      });
+      await command({type:action,rows});
+    },{label:'Import for review'});
+  if (action==='matchBank') {
+    const rows=workspace.bankStatement ?? [];
+    const row=rows.find(item=>item.id===id && !item.paymentId);
+    if (!row) throw new Error('Statement row unavailable');
+    const candidates=workspace.payments.filter(payment=>payment.account==='bank' && payment.amount===row.amount &&
+      workspace.bookings.some(booking=>booking.id===payment.booking && !booking.cancelledAt) &&
+      !rows.some(item=>item.paymentId===payment.id)).sort((a,b)=>Number(b.date===row.date)-Number(a.date===row.date));
+    return formPanel('Match bank credit','Compare the statement date, amount and reference with an existing receipt.',
+      list([['Reference',row.ref],['Statement date',row.date],['Amount',amount(row.amount)]])+
+      select('paymentId','Receipt',candidates.map(payment=>{const booking=workspace.bookings.find(item=>item.id===payment.booking);
+        return [payment.id,[payment.date,info('clients',booking.client),payment.id].join(' · ')];
+      }),'','Choose receipt'),
+      async data=>command({type:action,statementId:row.id,paymentId:data.paymentId}),{label:'Confirm match'});
+  }
+  if (action==='submitClose') {
+    const day=closingDate || today();
+    return formPanel('Submit Daily Closing','Enter the actual balance for each account. Differences are included in the review.',
+      closingBalances(workspace,day).map(row=>input(row.id,row.id+' (expected '+amount(row.expected)+')',
+        '','number','min="0" step="0.01" required')).join(''),async data=>{
+      const counted=Object.fromEntries(closingBalances(workspace,day).map(row=>{
+        if (!data[row.id]?.trim()) throw new Error('Enter each counted balance');
+        return [row.id,cents(data[row.id])];
+      }));
+      await command({type:action,day,counted});
+    },{label:'Send for approval'});
+  }
+  if (!['Owner','Admin'].includes(actor.role)) throw new Error('Closing decision permission denied');
+  const review=(workspace.dailyReviews ?? []).find(item=>item.id===id && item.status==='Pending');
+  if (!review) throw new Error('Closing review unavailable');
+  return formPanel(decision==='Approved'?'Approve closing':'Return closing',
+    'Review the counted balances and differences before recording the decision.',
+    textarea('note',decision==='Returned'?'Reason (required)':'Approval note'),async data=>
+      command({type:action,day:review.day,reviewId:review.id,decision,note:data.note}),{label:'Save decision'});
+}
+
+function dailyClosePage() {
+  const day=closingDate || today();
+  const canReview=['Owner','Admin','Accountant'].includes(actor.role);
+  const history=(workspace.dailyReviews ?? []).filter(row=>row.day===day);
+  const latest=history.at(-1);
+  const bankRows=workspace.bankStatement ?? [];
+  return heading('Daily Closing','Compare journal balances with actual balances and review bank credits.',
+    canReview && (!latest || latest.status==='Returned')?button('Submit balances','submitClose',true):'')+
+    '<div class="panel">'+input('closingDate','Closing date',day,'date')+'</div>'+
+    sections(closingBalances(workspace,day),['Account','Opening','Money in','Money out','Expected closing'],row=>tr(
+      html(workspace.accounts.find(account=>account.id===row.id)?.name || row.id),
+      html(amount(row.opening)),html(amount(row.in)),html(amount(row.out)),html(amount(row.expected))))+
+    (latest?'<section class="panel"><h2>Closing review '+tag(latest.status)+'</h2>'+
+      sections(latest.accounts,['Account','Expected at submission','Counted','Difference'],row=>tr(
+        html(row.id),html(amount(row.expected)),html(amount(row.counted)),html(amount(row.difference))))+
+      (latest.status==='Pending' && ['Owner','Admin'].includes(actor.role)
+        ?button('Approve','decideClose:'+latest.id+':Approved',true)+button('Return','decideClose:'+latest.id+':Returned'):'')+
+      '<h3>Review history</h3>'+sections(history,['Submitted','Status','Decision time','Note'],row=>tr(
+        html(displayDate(row.createdAt)),tag(row.status),html(displayDate(row.decidedAt)),html(row.note || '—')))+'</section>':'')+
+    '<section class="panel"><h2>Bank statement matching</h2>'+
+    (canReview?button('Import bank credits','importBank',true):'')+
+    sections(bankRows.filter(row=>row.date===day),['Bank reference','Amount','Match'],row=>tr(
+      html(row.ref),html(amount(row.amount)),row.paymentId?html(row.paymentId):canReview?
+        actionLink('Review candidates','matchBank:'+encodeURIComponent(row.id)):tag('Unmatched')))+'</section>';
+}
+
 function activityPage(section) {
   if(section==='approvals') return heading('Approvals','Review booking discounts that exceed the company approval threshold.')+
     sections(workspace.approvals??[],['Requested','Client','Property','Discount','Status',''],
@@ -2700,6 +3449,128 @@ function activityPage(section) {
       actionLink('Open report','openReport:'+row.id)));
 }
 
+let sourceFrom='';
+let sourceTo='';
+let selectedSource='';
+function campaignAnalyticsPage() {
+  const invalid=sourceFrom && sourceTo && sourceFrom>sourceTo;
+  const filters='<div class="panel form-grid">'+input('sourceFrom','From',sourceFrom,'date')+
+    input('sourceTo','Through',sourceTo,'date')+'</div>';
+  const header=heading('Campaign Analytics','Track leads, completed sales visits, bookings and spend.',
+    (permitted(actor,'campaigns','add')?button('Add campaign','new:campaigns',true):'')+
+    (permitted(actor,'campaignSpend','add')?button('Record spend','new:campaignSpend'):''));
+  if (invalid) return header+filters+'<p role="alert">Choose an end date on or after the start date.</p>';
+  const {rows,total}=campaignReport(workspace,sourceFrom,sourceTo);
+  const cost=(spend,count)=>count ? amount(Math.round(spend/count)) : '—';
+  const rate=row=>row.visits ? (100*row.converted/row.visits).toFixed(1)+'%' : '—';
+  return header+filters+'<section class="panel"><h2>Visit-to-booking conversion</h2>'+
+    '<p><strong>'+html(rate(total))+'</strong> · '+html(total.converted)+' of '+html(total.visits)+
+    ' completed sales visits linked to an active booking by the end date.</p>'+
+    '<p class="muted">Each metric uses its own date. Leads use their entry date in Pakistan time. Campaign bookings need a linked sales visit. Cost per lead and booking compare totals in the selected dates.</p></section>'+
+    sections(rows,['Campaign','Leads','Visits','Converted visits','Visit conversion','Bookings','Spend','Cost per lead','Cost per booking'],row=>tr(
+      row.id ? actionLink(row.name,'details:campaigns:'+row.id) : html(row.name),
+      html(row.leads),html(row.visits),html(row.converted),html(rate(row)),html(row.bookings),
+      html(amount(row.spend)),html(cost(row.spend,row.leads)),html(cost(row.spend,row.bookings))));
+}
+
+function leadSourcesPage() {
+  const rows=leadSourceReport(active('leads'),active('enquiries'),sourceFrom,sourceTo);
+  const selected=rows.find(row=>row.source===selectedSource);
+  return heading('Lead Sources','Date range uses the original entry date. Won and transferred show the current status of those records.')+
+    '<div class="panel form-grid">'+input('sourceFrom','From',sourceFrom,'date')+
+    input('sourceTo','Through',sourceTo,'date')+'</div>'+
+    (sourceFrom && sourceTo && sourceFrom>sourceTo ? '<p role="alert">Choose an end date on or after the start date.</p>' :
+      sections(rows,['Source','Enquiries','Transferred','Leads','Won','Lead win rate'],row=>tr(
+        actionLink(row.source,'sourceDetails:'+encodeURIComponent(row.source)),
+        html(row.enquiries.length),html(row.transferred),html(row.leads.length),html(row.won),
+        html(row.leads.length ? (100*row.won/row.leads.length).toFixed(1)+'%' : '—'))))+
+    (selected ? '<section class="panel"><h2>'+html(selected.source)+'</h2>'+
+      sections(selected.leads,['Lead','Created','Stage'],row=>tr(
+        actionLink(row.values.name,'details:leads:'+row.id),html(displayDate(row.createdAt)),tag(row.values.stage)))+
+      sections(selected.enquiries,['Enquiry','Created','Status'],row=>tr(
+        actionLink(row.values.name,'details:enquiries:'+row.id),html(displayDate(row.createdAt)),
+        tag(row.conversion?'Converted':row.values.status || 'New')))+'</section>' : '');
+}
+
+const dealChecklist=['Signed agreement','Buyer identification','Payment evidence'];
+const isReviewed=row=>row.officeReview?.version===row.version;
+
+function bookingChoice(row) {
+  return clientLabel(row.client)+' · '+info('inventory',row.item)+' · '+row.date;
+}
+
+function dealChecklistPanel(booking) {
+  if (!available('dealFiles')) return '';
+  const files=active('dealFiles').filter(row=>row.values.booking===booking.id);
+  return '<section class="panel"><h3>Signed-deal checklist</h3>'+
+    sections(dealChecklist,['Checklist item','Status','Files'],category=>{
+      const matches=files.filter(row=>row.values.category===category);
+      return tr(html(category),tag(matches.some(isReviewed)?'Verified':matches.length?'Awaiting review':'Missing'),
+        matches.map(row=>actionLink(row.values.name,'details:dealFiles:'+row.id)).join(' · '));
+    })+(!booking.cancelledAt && permitted(actor,'dealFiles','add')?
+      button('Attach deal document','dealFileFor:'+booking.id):'')+'</section>';
+}
+
+function officeForecastPage() {
+  const rows=officeForecast(workspace,today());
+  return heading('Office Payment Forecast','Expected installment collections and planned office outgoings by month.',
+    permitted(actor,'officePayments','add')?button('Add planned payment','new:officePayments',true):'')+
+    '<section class="panel"><p>Overdue amounts appear in a separate row. Add office bills, salaries or supplier dues here when you have a payment date. Mark the plan Paid after posting the actual payment through the usual finance screen.</p>'+
+    sections(rows,['Period','Expected collections','Planned payments','Net expected'],row=>tr(
+      html(row.month),html(amount(row.incoming)),html(amount(row.outgoing)),html(amount(row.incoming-row.outgoing))))+
+    '</section><section class="panel"><h2>Payment plan</h2>'+
+    sections(active('officePayments').slice().sort((a,b)=>a.values.due.localeCompare(b.values.due)),
+      ['Payment','Due date','Amount','Status'],row=>tr(actionLink(row.values.name,'details:officePayments:'+row.id),
+        html(row.values.due),html(amount(cents(row.values.amount))),tag(row.values.status)))+'</section>';
+}
+
+function officeAdvancePanel() {
+  const all=workspace.payroll ?? [];
+  const rows=all.filter(row=>row.kind==='Office advance' && (!payrollEmployee || payrollEmployee===row.employee));
+  return '<section class="panel"><h2>Office advance settlements</h2>'+
+    sections(rows,['Staff','Issued','Purpose','Advance','Expenses cleared','Cash returned','Balance',''],row=>{
+      const settled=all.filter(entry=>entry.advanceId===row.id);
+      const expense=settled.filter(entry=>entry.kind==='Office expense settlement').reduce((sum,entry)=>sum+entry.amount,0);
+      const returned=settled.filter(entry=>entry.kind==='Office cash returned').reduce((sum,entry)=>sum+entry.amount,0);
+      const balance=row.amount-expense-returned;
+      return tr(html(staffPayName(row.employee)),html(row.date),html(row.memo),html(amount(row.amount)),
+        html(amount(expense)),html(amount(returned)),html(amount(balance)),
+        balance>0 && permitted(actor,'payroll','add')?actionLink('Settle','settleAdvance:'+row.id):'');
+    })+'</section>';
+}
+
+function staffPayName(id) {
+  return workspace.payrollReview?.staff.find(row=>row.id===id)?.values.name ?? info('staff',id);
+}
+
+function payslip(id) {
+  if (!available('payroll')) throw new Error('Payroll access denied');
+  const row=workspace.payroll.find(entry=>entry.kind==='Salary' && entry.id===id);
+  if (!row) throw new Error('Salary posting unavailable');
+  return pdf('Payslip '+row.date+' '+row.id.slice(0,8),[
+    ['Employee',staffPayName(row.employee)],['Posting date',row.date],['Payroll reference',row.id],
+    ['Gross salary',amount(row.amount)],['Salary advance deduction',amount(row.deduction ?? 0)],
+    ['Net paid',amount(row.amount-(row.deduction ?? 0))],['Payment account',row.cash],['Notes',row.memo || '—']
+  ]);
+}
+
+let payrollMonth='';
+function payrollPreview() {
+  const review=workspace.payrollReview;
+  if (!review && (!available('staff') || !available('attendance'))) return '';
+  const month=payrollMonth || today().slice(0,7);
+  const rows=monthlyPayroll(review?.staff ?? active('staff'),review?.attendance ?? active('attendance'),workspace.payroll ?? [],month)
+    .filter(row=>!payrollEmployee || row.id===payrollEmployee);
+  return '<section class="panel"><h2>Monthly payroll preview</h2>'+
+    '<p class="muted">Configured salary and recorded payments are shown separately. Attendance and recoveries are available for review before posting payroll.</p>'+
+    input('payrollMonth','Payroll month',month,'month')+
+    sections(rows,['Staff','Present','Late','Absent','Leave','Overtime (min)','Base salary','Salary paid',
+      'Commission paid','New advances','Recoveries','Advance balance at month end'],row=>tr(
+        html(row.name),html(row.Present),html(row.Late),html(row.Absent),html(row.Leave),html(row.overtime),
+        html(row.salary ? amount(cents(row.salary)) : '—'),html(amount(row.salaryPaid)),html(amount(row.commission)),
+        html(amount(row.advances)),html(amount(row.recovered)),html(amount(row.advanceBalance))))+'</section>';
+}
+
 let payrollEmployee='';
 let payrollKind='';
 function payrollRows() {
@@ -2713,17 +3584,22 @@ function payrollPage() {
     if(!report.has(row.employee)) report.set(row.employee,{Advance:0,Recovery:0,Salary:0,Commission:0});
     const totals=report.get(row.employee);
     if(Object.hasOwn(totals,row.kind)) totals[row.kind]+=row.amount;
+    if(row.kind==='Salary') {
+      totals.Recovery+=row.deduction ?? 0;
+      totals.Salary-=row.deduction ?? 0;
+    }
   }
   return heading('Staff payments','Salary, commission and advance balances by staff member.',exportsBar('payroll')+
     (permitted(actor,'payroll','add')?button('+ Staff payment','payroll',true):''))+
-    '<div class="panel form-grid">'+select('payrollEmployee','Staff member',choices('staff'),payrollEmployee,'All staff')+
-    select('payrollKind','Transaction type',['Salary','Commission','Advance','Recovery'],payrollKind,'All types')+'</div>'+
+    '<div class="panel form-grid">'+select('payrollEmployee','Staff member',workspace.payrollReview?.staff.map(row=>[row.id,row.values.name]) ?? choices('staff'),payrollEmployee,'All staff')+
+    select('payrollKind','Transaction type',['Salary','Commission','Advance','Recovery','Office advance','Office expense settlement','Office cash returned'],payrollKind,'All types')+'</div>'+payrollPreview()+
     '<section class="panel"><h2>Advance balances</h2>'+sections([...report],['Staff','Advances','Recovered','Outstanding','Salary paid','Commission paid'],
-      ([id,row])=>tr(html(info('staff',id)),html(amount(row.Advance)),html(amount(row.Recovery)),html(amount(row.Advance-row.Recovery)),
-        html(amount(row.Salary)),html(amount(row.Commission))))+'</section>'+
+      ([id,row])=>tr(html(staffPayName(id)),html(amount(row.Advance)),html(amount(row.Recovery)),html(amount(row.Advance-row.Recovery)),
+        html(amount(row.Salary)),html(amount(row.Commission))))+'</section>'+officeAdvancePanel()+
     '<section class="panel"><h2>Payment history</h2>'+sections(payrollRows().slice().sort((a,b)=>b.date.localeCompare(a.date)),
-      ['Date','Staff member','Type','Amount','Account'],row=>tr(html(row.date),html(info('staff',row.employee)),
-        tag(row.kind),html(amount(row.amount)),html(row.cash)))+'</section>';
+      ['Date','Staff member','Type','Amount','Account','Reference',''],row=>tr(html(row.date),html(staffPayName(row.employee)),
+        tag(row.kind),html(amount(row.amount)),html(row.cash),html(row.memo),
+        row.kind==='Salary'?actionLink('Payslip PDF','payslip:'+row.id):''))+'</section>';
 }
 
 function templateDialog(id) {

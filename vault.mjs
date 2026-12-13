@@ -19,7 +19,19 @@ export async function getVault() {
   });
 }
 
-async function putVault(value,expected) {
+export async function getRecoveryVaults(email, companyId) {
+  const record = 'password:' + JSON.stringify([email, companyId]);
+  const prefix = 'recovery:' + JSON.stringify([record]).slice(0, -1) + ',';
+  const connection = await db;
+  return new Promise((resolve, reject) => {
+    const request = connection.transaction('vault').objectStore('vault')
+      .getAll(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function putVault(value,expected,keepPrevious=false) {
   const record = vaultRecord;
   const connection = await db;
   return new Promise((resolve,reject) => {
@@ -31,7 +43,13 @@ async function putVault(value,expected) {
       if (current.result?.generation !== expected) {
         conflict = true;
         tx.abort();
-      } else if (value) values.put({...value,...(value.biometric===undefined&&current.result?.biometric?{biometric:current.result.biometric}:{})},record);
+      } else if (value) {
+        if (keepPrevious && current.result) {
+          values.add(current.result, 'recovery:' + JSON.stringify([record,current.result.generation]));
+        }
+        const biometric = !keepPrevious && value.biometric === undefined && current.result?.biometric;
+        values.put(biometric ? {...value,biometric} : value,record);
+      }
       else values.delete(record);
     };
     tx.oncomplete = () => resolve();
@@ -49,12 +67,12 @@ async function derivePinKey(pin,salt,extractable=false) {
 
 export const makeKey = (pin,salt) => derivePinKey(pin,salt);
 
-export async function seal(key,salt,data,expected,biometric) {
+export async function seal(key,salt,data,expected,biometric,keepPrevious=false) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ciphertext = await crypto.subtle.encrypt({name:'AES-GCM',iv},key,
     new TextEncoder().encode(JSON.stringify(data)));
   const generation = crypto.randomUUID();
-  await putVault({salt,iv,ciphertext,generation,biometric},expected);
+  await putVault({salt,iv,ciphertext,generation,biometric},expected,keepPrevious);
   return generation;
 }
 

@@ -1066,3 +1066,21 @@ body{background:radial-gradient(ellipse at 88% 5%,var(--page-glow,transparent),t
 .staff-chat-reactions[hidden]{display:none}
 .staff-media-original{display:block;width:auto;max-width:100%;height:auto;max-height:68dvh;object-fit:contain;margin:0 auto}
 .staff-media-download{display:inline-flex;align-items:center;padding:.65rem .9rem;margin-block:.65rem;color:var(--ink);border:1px solid var(--line);border-radius:.55rem}
+
+/* Keep installation beside navigation and outside the sign-in form. */
+.install-corner{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:40px;
+ padding:0 12px;border:1px solid #9aaaff80;border-radius:999px;background:#29206f;color:#fff;
+ font-size:.78rem;font-weight:700;white-space:nowrap;box-shadow:0 3px 10px #17114c33}
+.install-corner svg{width:16px;height:16px;flex:none}
+.install-corner:hover{background:#44339b}
+.install-corner:focus-visible{outline:3px solid #a9e5ff;outline-offset:2px}
+.install-corner[hidden]{display:none}
+.auth-brand .install-corner{position:absolute;inset:9px 9px auto auto;min-height:36px;background:#211654d9}
+@media(max-width:540px){.top-actions .install-corner{padding:0;width:40px;flex:none}.top-actions .install-corner span{display:none}}
+
+@media print{
+ body:has(dialog[open] .print-receipt) > :not(dialog[open]){display:none!important}
+ dialog[open]:has(.print-receipt){position:static;display:block;max-width:none;max-height:none;width:auto;margin:0;border:0;box-shadow:none;background:white;color:black}
+ dialog[open]:has(.print-receipt) :not(.print-receipt):not(:has(.print-receipt)):not(.print-receipt *){display:none!important}
+ dialog[open]:has(.print-receipt)::backdrop{background:none}
+}

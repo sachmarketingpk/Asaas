@@ -527,6 +527,10 @@ export function attachStaffChat({getContext, request, updateOutbox, verifyDevice
         label.append(box,person.name + ' · ' + person.role);
         return label;
       });
+    const shareHistory = document.createElement('input');
+    shareHistory.type = 'checkbox';
+    const historyOption = document.createElement('label');
+    historyOption.append(shareHistory, 'Let newly added members see earlier messages');
     const error = paragraph('');
     const save = button(existing ? 'Save group' : 'Create group',async () => {
       const members = choices.map(row => row.firstChild).filter(box => box.checked).map(box => box.value);
@@ -536,7 +540,7 @@ export function attachStaffChat({getContext, request, updateOutbox, verifyDevice
       }
       save.disabled = true;
       try {
-        await request(context,'staffChatGroup',{name:name.value,members,...(existing ? {peer:existing.id,version:existing.version} : {})});
+        await request(context,'staffChatGroup',{name:name.value,members,shareHistory:shareHistory.checked,...(existing ? {peer:existing.id,version:existing.version} : {})});
         if (matchContext()?.scope !== context.scope || !save.isConnected) return;
         dialog.close();
         rosterLoaded = false;
@@ -545,7 +549,7 @@ export function attachStaffChat({getContext, request, updateOutbox, verifyDevice
         if (save.isConnected) error.textContent = issue.message;
       } finally {save.disabled = false;}
     });
-    prompt(existing ? 'Edit group' : 'New staff group',[name,...choices,error,save]);
+    prompt(existing ? 'Edit group' : 'New staff group',[name,...choices,...(existing ? [historyOption] : []),error,save]);
   }
 
   async function openAdminChat(createGroup=false) {

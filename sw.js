@@ -1,7 +1,8 @@
-const CACHE = 'crm-shell-v58-chat-archive';
+const CACHE = 'crm-shell-v71-advance-date-fix';
 const SHELL = ['./','./index.html','./style.css','./config.mjs','./app.mjs','./vault.mjs','./staff-chat.mjs','./staff-call.mjs','./movable-bubble.mjs',
   './pdf.mjs','./documents-vendor.mjs','./spreadsheets-vendor.mjs','./scan-vendor.mjs','./core/workspace.mjs','./core/sales.mjs','./core/ledger.mjs','./core/sync.mjs',
   './manifest.webmanifest','./mark.svg','./icon-192.png','./icon-512.png'];
+const configURL = new URL('./config.mjs',self.registration.scope).href;
 const urls = new Map(SHELL.map(path=>{
   const url = new URL(path,self.registration.scope);
   return [url.pathname,url.href];
@@ -36,6 +37,17 @@ self.addEventListener('fetch',event=>{
   if (!asset) return;
   event.respondWith((async ()=>{
     const cache=await caches.open(CACHE);
+    if (asset===configURL) {
+      try {
+        const fresh=await fetch(request,{cache:'no-cache'});
+        if (fresh.ok) return fresh;
+        return (await cache.match(asset))??fresh;
+      } catch (error) {
+        const offlineConfig=await cache.match(asset);
+        if (offlineConfig) return offlineConfig;
+        throw error;
+      }
+    }
     return (await cache.match(asset))??fetch(request);
   })());
 });

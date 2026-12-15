@@ -2912,36 +2912,39 @@ function installControl() {
     svg('download')+'<span>Install App</span></button>';
 }
 
-function authView(mode,message='') {
+function authView(mode,message='',notice='') {
   staffChat?.reset();
   themeApply({});
   const signedOut = mode === 'signin';
   const recovering = signedOut && resetPasswordMode;
   const inputs = mode==='quickPin' ?
     input('pin','6-digit device PIN','','password','required pattern="[0-9]{6}" maxlength="6" inputmode="numeric" autocomplete="off"') :
-    mode === 'choose' ?
+    mode === 'choose' || mode === 'retryWorkspace' ?
     select('company','Workspace',workspaceChoices.map(row=>[row.id,row.name]),workspaceChoices[0]?.id || '') :
     mode === 'resetPassword' ?
       (signupMode ? input('fullName','Full name','','text','required maxlength="100" autocomplete="name"')+
         input('dob','Date of birth','','date','required autocomplete="bday"') : '')+
       input('password','New password','','password','required minlength="12" autocomplete="new-password"') :
-    input('email','Gmail address',authEmail,'email','required autocomplete="username"')+
+    input('email','Gmail address',authEmail,'email','required autocomplete="username"'+(recovering && emailRequested?' readonly':''))+
       (recovering ? (emailRequested?input('code','6-digit email code','','text','required pattern="[0-9]{6}" inputmode="numeric" autocomplete="one-time-code"'):'') :
         input('password','Password','','password','required minlength="12" autocomplete="current-password"'));
-  const primary = mode==='quickPin' ? 'Unlock workspace' : mode==='choose' ? 'Continue' : mode==='resetPassword' ? 'Save password and log in' :
+  const primary = mode==='quickPin' ? 'Unlock workspace' : mode==='retryWorkspace' ? 'Retry opening workspace' : mode==='choose' ? 'Continue' : mode==='resetPassword' ? 'Save password and log in' :
     recovering ? (emailRequested ? 'Verify code' : 'Email me a code') : 'Log in';
-  const title = mode==='quickPin' ? 'Unlock Asaas' : mode==='choose' ? 'Choose a workspace' : mode==='resetPassword' ? 'Set your password' :
+  const title = mode==='quickPin' ? 'Unlock Asaas' : mode==='retryWorkspace' ? 'Open workspace' : mode==='choose' ? 'Choose a workspace' : mode==='resetPassword' ? 'Set your password' :
     recovering ? (signupMode ? 'Create account' : 'Verify your email') : 'Welcome back';
   app.innerHTML='<main id="main" class="auth"><section class="auth-card"><div class="auth-brand">'+
     installControl()+'<img alt="" src="'+appIcon+'"><div><b>'+html(appName)+'</b></div></div>'+
     '<div class="auth-content"><h1>'+title+'</h1>'+
     '<form id="auth-form" data-mode="'+mode+'">'+inputs+
     '<p class="form-error" id="auth-error" role="alert" '+(message?'':'hidden')+'>'+html(message)+'</p>'+
-    '<button class="primary" type="submit">'+primary+'</button></form>'+
+    '<p id="auth-notice" class="muted" role="status" '+(notice?'':'hidden')+'>'+html(notice)+'</p>'+
+    '<button class="primary" type="submit">'+primary+'</button>'+
+    (recovering&&emailRequested?'<button class="text-button" type="button" id="resend-email-code">Resend code</button>'+
+      '<button class="text-button" type="button" id="change-email">Change email</button>':'')+'</form>'+
     (signedOut&&!recovering?'<button class="text-button" type="button" id="create-account">Create account</button>':'')+
     (signedOut&&!recovering?'<button class="text-button" type="button" id="forgot-password">Forgot password?</button>':'')+
     (mode==='quickPin'?'<button class="text-button" type="button" data-go="accountLogin">Use email and password</button>':'')+
-    (recovering || mode==='resetPassword'?'<button class="text-button" type="button" data-go="accountLogin">Back to login</button>':'')+
+    (recovering || mode==='resetPassword' || mode==='retryWorkspace'?'<button class="text-button" type="button" data-go="accountLogin">Back to login</button>':'')+
     '</div></section></main>';
 
 }
@@ -2949,6 +2952,20 @@ function authError(message) {
   const target=one('#auth-error');
   if (target) {target.textContent=message;target.hidden=false;}
 }
+async function requestAuthEmail(form) {
+  const signupKey=signupMode ? new URL(location.href).searchParams.get('officeJoin') : null;
+  const isSignup=signupMode;
+  const result=await api('startEmail',{email:authEmail,signup:isSignup,...(signupKey?{signupKey}:{})},null);
+  if (!form.isConnected) return;
+  if (isSignup && result?.emailAccepted!==true) {
+    throw new Error('The server did not confirm the signup email. Ask the office owner to check the Apps Script deployment.');
+  }
+  emailRequested=true;
+  authView('signin','',isSignup
+    ? 'Code requested. Check Gmail and Spam. You can request a new code after 90 seconds.'
+    : 'If this email can sign in, check your inbox for a code.');
+}
+
 async function signedIn(result,initialWorkspace) {
   session=result;
   workspaceChoices=result.workspaces;
@@ -2963,6 +2980,7 @@ async function signedIn(result,initialWorkspace) {
 
 async function enroll(id,initialWorkspace) {
   if (!workspaceChoices.some(choice=>choice.id===id) || !loginPassword) throw new Error('Choose a workspace and log in again.');
+  const form=one('#auth-form');
   const verified = session;
   selectPasswordVault(verified.email,id);
   const vault = await getVault();
@@ -2973,6 +2991,7 @@ async function enroll(id,initialWorkspace) {
     catch {keepPrevious = true;}
     if (previous && (previous.actor.email!==verified.email || previous.base.companyId!==id)) throw new Error('Saved workspace identity changed.');
   }
+  if (form && !form.isConnected) return;
   const deviceId=previous?.deviceId || crypto.randomUUID();
   const nextSalt=(!keepPrevious && vault?.salt) || crypto.getRandomValues(new Uint8Array(16));
   const cached=previous && !previous.revoked && typeof previous.access==='string' &&
@@ -2993,7 +3012,9 @@ async function enroll(id,initialWorkspace) {
   const local={...previous,base,actor:result.actor,access:result.access,session:verified,deviceId,
     queue:previous?.queue || [],staffChatOutbox:previous?.staffChatOutbox || [],failures:previous?.failures || [],
     revoked:false,leaseUntil:result.serverAt+7*86400000};
+  if (form && !form.isConnected) return;
   const nextGeneration=await seal(derivedKey,nextSalt,local,vault?.generation,undefined,keepPrevious);
+  if (form && !form.isConnected) return;
   salt=nextSalt;key=derivedKey;generation=nextGeneration;saved=local;
   rememberLoginWorkspace(local);
   loginPassword=undefined;
@@ -3145,28 +3166,27 @@ document.addEventListener('submit',async event=>{
       if (resetPasswordMode) {
         if (emailRequested) {
           const verified=await api('verifyEmail',{email:authEmail,code:data.code},null);
+          if (!form.isConnected) return;
           if (verified.existingPassword) {
             signupMode=false;resetPasswordMode=false;emailRequested=false;
-            return authView('signin','Office access added. Sign in with your existing password.');
+            return authView('signin','Sign in with your existing password.');
           }
           await signedIn(verified);
         }
-        else {
-          const signupKey=signupMode ? new URL(location.href).searchParams.get('officeJoin') : null;
-          await api('startEmail',{email:authEmail,signup:signupMode,...(signupKey?{signupKey}:{})},null);
-          emailRequested=true;authView('signin');
-        }
+        else await requestAuthEmail(form);
         return;
       }
       if (submit) submit.textContent='Checking password…';
       const {initialWorkspace,...account}=await api('password',{email:authEmail,password:data.password,
         openWorkspace:true,workspaceHint:loginWorkspaceHint()},null);
+      if (!form.isConnected) return;
       loginPassword = data.password;
       if (submit) submit.textContent='Opening workspace…';
       await signedIn(account,initialWorkspace);
     } else if (form.dataset.mode==='resetPassword') {
       const profile = signupMode ? {fullName:data.fullName,dob:data.dob} : undefined;
       const completed=await api('setPassword',{password:data.password,profile});
+      if (!form.isConnected) return;
       if (completed?.until) session={...session,until:completed.until};
       signupMode=false;resetPasswordMode=false;emailRequested=false;
       const cleanUrl=new URL(location.href);
@@ -3175,21 +3195,35 @@ document.addEventListener('submit',async event=>{
         history.replaceState(history.state,'',cleanUrl);
       }
       loginPassword=data.password;
-      if (workspaceChoices.length===1) await enroll(workspaceChoices[0].id);
-      else authView('choose');
-    } else if (form.dataset.mode==='choose') {
+      const oneWorkspace=workspaceChoices.length===1;
+      authView('retryWorkspace','','Password saved. Open your workspace to continue.');
+      if (oneWorkspace) {
+        const retryForm=one('#auth-form');
+        const retryButton=one('button[type=submit]',retryForm);
+        retryButton.disabled=true;
+        retryButton.textContent='Opening workspace…';
+        try {await enroll(workspaceChoices[0].id);}
+        catch (error) {if (retryForm.isConnected) authError(errorText(error));}
+        finally {
+          retryButton.disabled=false;
+          retryButton.textContent='Retry opening workspace';
+        }
+      }
+    } else if (form.dataset.mode==='choose' || form.dataset.mode==='retryWorkspace') {
       if (submit) submit.textContent='Opening workspace…';
       await enroll(data.company);
     }
   } catch (error) {
-    if (form.id==='auth-form') authError(errorText(error)); else toast(errorText(error));
+    if (form.id==='auth-form') {
+      if (form.isConnected) authError(errorText(error));
+    } else toast(errorText(error));
   } finally {
     if (submit) {submit.disabled=false;submit.textContent=originalLabel;}
   }
 });
 
 document.addEventListener('click',event=>{
-  const target=event.target.closest('[data-go],#change-email,#cancel-reconnect,#password-mode,#forgot-password,#create-account,#staff-code-mode');
+  const target=event.target.closest('[data-go],#change-email,#cancel-reconnect,#password-mode,#forgot-password,#create-account,#staff-code-mode,#resend-email-code');
   if (!target) return;
   if (target.id==='staff-code-mode') {
     authEmail=one('[name=email]')?.value ?? authEmail;
@@ -3205,6 +3239,24 @@ document.addEventListener('click',event=>{
   if (target.id==='password-mode') {
     authEmail=one('[name=email]')?.value ?? authEmail;
     resetPasswordMode=false;passwordMode=!passwordMode;authView('signin');return;
+  }
+  if (target.id==='resend-email-code') {
+    const form=target.closest('form');
+    const verifyButton=one('button[type=submit]',form);
+    if (!form || target.disabled || verifyButton?.disabled || !resetPasswordMode || !emailRequested) return;
+    target.disabled=true;
+    if (verifyButton) verifyButton.disabled=true;
+    const status=one('#auth-notice',form);
+    status.hidden=false;
+    status.textContent='Requesting another code…';
+    one('#auth-error',form).hidden=true;
+    void requestAuthEmail(form).catch(error=>{
+      if (form.isConnected) {status.hidden=true;authError(errorText(error));}
+    }).finally(()=>{
+      target.disabled=false;
+      if (verifyButton) verifyButton.disabled=false;
+    });
+    return;
   }
   if (target.id==='change-email') {
     emailRequested=false;authView('signin');return;

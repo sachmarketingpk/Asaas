@@ -48,7 +48,8 @@ async function putVault(value,expected,keepPrevious=false) {
           values.add(current.result, 'recovery:' + JSON.stringify([record,current.result.generation]));
         }
         const biometric = !keepPrevious && value.biometric === undefined && current.result?.biometric;
-        values.put(biometric ? {...value,biometric} : value,record);
+        const fastPin=!keepPrevious && value.fastPin===undefined ? current.result?.fastPin : value.fastPin;
+        values.put({...value,...(biometric?{biometric}:{}),fastPin},record);
       }
       else values.delete(record);
     };
@@ -150,3 +151,30 @@ export async function unlockWithDevice(vault) {
 }
 
 export async function clearVault(expected) { await putVault(null,expected); }
+
+export async function enableQuickPin(pin,password,vault) {
+  if (!/^\d{6}$/.test(pin) || /^(\d)\1{5}$/.test(pin) || ['123456','654321'].includes(pin))
+    throw new Error('Choose a less predictable six-digit PIN.');
+  const original=await derivePinKey(password,vault.salt,true);
+  try {await openWithKey(original,vault);}
+  catch {throw new Error('Current password is incorrect.');}
+  const salt=randomBytes(16);
+  const iv=randomBytes(12);
+  const wrappingKey=await derivePinKey(pin,salt);
+  const rawKey=await crypto.subtle.exportKey('raw',original);
+  const wrappedKey=await crypto.subtle.encrypt({name:'AES-GCM',iv},wrappingKey,rawKey);
+  const generation=crypto.randomUUID();
+  await putVault({...vault,generation,fastPin:{salt,iv,wrappedKey}},vault.generation);
+  return generation;
+}
+
+export async function unlockWithQuickPin(pin,vault) {
+  if (!/^\d{6}$/.test(pin) || !vault?.fastPin) throw new Error('Enter your six-digit device PIN.');
+  const {salt,iv,wrappedKey}=vault.fastPin;
+  try {
+    const wrappingKey=await derivePinKey(pin,salt);
+    const rawKey=await crypto.subtle.decrypt({name:'AES-GCM',iv},wrappingKey,wrappedKey);
+    const key=await crypto.subtle.importKey('raw',rawKey,'AES-GCM',false,['encrypt','decrypt']);
+    return await openWithKey(key,vault);
+  } catch {throw new Error('Device PIN is incorrect or the saved workspace changed.');}
+}

@@ -48,7 +48,7 @@ export function attachStaffChat({getContext, request, updateOutbox, verifyDevice
   panel.setAttribute('aria-label', 'Staff Chat');
   panel.innerHTML = `<header><strong>Quick chat</strong><button type="button" data-chat-close aria-label="Close chat">×</button></header>
     <div class="staff-chat-directory">
-      <div class="staff-inbox-title"><strong>Inbox</strong><button type="button" data-chat-group hidden>New group</button></div>
+      <div class="staff-inbox-title"><strong>Inbox</strong><button type="button" data-find-colleague hidden>Find staff</button><button type="button" data-chat-group hidden>New group</button></div>
       <input type="search" aria-label="Find a group" placeholder="Search groups">
       <div class="staff-inbox-filters" aria-label="Filter conversations">
         <button type="button" data-inbox-filter="all" aria-pressed="true">All</button>
@@ -61,7 +61,7 @@ export function attachStaffChat({getContext, request, updateOutbox, verifyDevice
     <div class="staff-chat-conversation">
       <div class="staff-thread-top"><button type="button" data-chat-back aria-label="Back to conversations">←</button>
         <div class="staff-thread-identity"><button type="button" data-chat-person>Select a group</button><small data-chat-presence></small></div>
-        <div class="staff-thread-tools"><button type="button" data-chat-gallery hidden>Media</button></div>
+        <div class="staff-thread-tools"><button type="button" data-chat-followup hidden>Follow-up</button><button type="button" data-chat-gallery hidden>Media</button></div>
       </div>
       <div data-chat-locked hidden></div>
       <div class="staff-chat-selection" hidden><strong data-chat-count></strong><button type="button" data-chat-all>Select all</button><button type="button" data-chat-forward>Forward</button><button type="button" data-chat-delete>Delete</button><button type="button" data-chat-cancel>Cancel</button></div>
@@ -271,6 +271,43 @@ export function attachStaffChat({getContext, request, updateOutbox, verifyDevice
   });
 
   const selection = panel.querySelector('.staff-chat-selection');
+  const followupButton=panel.querySelector('[data-chat-followup]');
+  function updateFollowupButton(target,context) {
+    const item=roster.find(row=>row.id===target);
+    followupButton.hidden=!context?.canFindStaff || !item?.assignedClient ||
+      (lockEnabled(context,target) && unlocked!==target);
+    followupButton.textContent=item?.followup?.due?'Follow-up · '+item.followup.due:'Follow-up';
+  }
+  followupButton.onclick=async ()=>{
+    const context=matchContext(),target=peer;
+    if (!context || !target || followupButton.hidden) return;
+    const same=()=>matchContext()?.scope===context.scope && peer===target;
+    try {
+      const current=await request(context,'staffChatFollowup',{peer:target,mode:'view'});
+      if (!same()) return;
+      const due=document.createElement('input');
+      due.type='date';due.value=current?.due||'';
+      due.setAttribute('aria-label','Follow-up due date');
+      const note=document.createElement('textarea');
+      note.maxLength=500;note.value=current?.note||'';
+      note.placeholder='Internal follow-up note';
+      note.setAttribute('aria-label','Internal follow-up note');
+      const error=paragraph('');
+      const update=async mode=>{
+        try {
+          await request(context,'staffChatFollowup',{peer:target,mode,version:current?.version||0,
+            due:due.value,note:note.value});
+          if (!same() || !error.isConnected) return;
+          dialog.close();
+          rosterLoaded=false;
+          void refresh(true);
+        } catch(issue) {if(error.isConnected) error.textContent=issue.message;}
+      };
+      prompt('Client follow-up',[due,note,error,button('Save reminder',()=>update('save')),
+        ...(current && !current.done?[button('Mark complete',()=>update('complete'))]:[])]);
+    } catch(issue) {report(issue);}
+  };
+
   const galleryButton = panel.querySelector('[data-chat-gallery]');
   const button = (label, handler) => {
     const node = document.createElement('button');
@@ -601,10 +638,11 @@ export function attachStaffChat({getContext, request, updateOutbox, verifyDevice
           directory.append(button(person.name + ' · ' + person.role,() => {
             const detail = person.sent + ' messages sent' + (person.chatEnabled ? '' : ' · Chat unavailable');
             const last = person.lastMessageAt ? 'Last message ' + new Date(person.lastMessageAt).toLocaleString() : 'No recorded messages';
+            const signedIn=person.lastLoginAt ? 'Last saved sign-in ' + new Date(person.lastLoginAt).toLocaleString() : '';
             const seen = person.lastSeen ? 'Last seen in chat ' + new Date(person.lastSeen).toLocaleString() : '';
             const conversations = threads.filter(thread => thread.members.some(member => member.id === person.id));
             prompt(person.name,[button('Back to activity',listStaff),paragraph(detail),paragraph(last),
-              ...(seen ? [paragraph(seen)] : []),...conversations.map(openThread)]);
+              ...(seen ? [paragraph(seen)] : []),...(signedIn ? [paragraph(signedIn)] : []),...conversations.map(openThread)]);
           }));
         }
         prompt('Staff Directory & Activity',[button('New group',() => groupEditor(context,data)),directory,
@@ -856,6 +894,7 @@ export function attachStaffChat({getContext, request, updateOutbox, verifyDevice
     lockPanel.hidden = true;
     personName.disabled = false;
     personName.textContent = 'Select a group';
+    followupButton.hidden=true;
     groupMembers = [];
     presenceLabel.textContent = '';
     messages.style.backgroundImage = '';
@@ -915,6 +954,7 @@ export function attachStaffChat({getContext, request, updateOutbox, verifyDevice
       messages.replaceChildren();
     }
     personName.textContent = roster.find(person => person.id === id)?.name || 'Group';
+    updateFollowupButton(id,context);
     const locked = lockEnabled(context,id) && unlocked !== id;
     form.hidden = locked;
     galleryButton.hidden = locked;
@@ -948,6 +988,7 @@ export function attachStaffChat({getContext, request, updateOutbox, verifyDevice
     const sorted = [...next].sort((a,b) => position(a)-position(b) || Number(!!b.settings?.favourite)-Number(!!a.settings?.favourite) || (b.latest?.at||0)-(a.latest?.at||0));
     if (!force && JSON.stringify(sorted) === JSON.stringify(roster) && people.childElementCount) return;
     roster = sorted;
+    if (peer) updateFollowupButton(peer,matchContext());
     applyConversationSettings();
     const query = search.value.trim().toLowerCase();
     const context = getContext();
@@ -973,6 +1014,12 @@ export function attachStaffChat({getContext, request, updateOutbox, verifyDevice
           if (person.latest) activity.textContent = new Date(person.latest.at).toLocaleTimeString('en-PK',
             {timeZone:'Asia/Karachi',hour:'numeric',minute:'2-digit'});
           button.dataset.unread = String(!!person.unread);
+          details.append(caption,description);
+          if (!isLocked && person.awaitingReply) {
+            const badge=document.createElement('small');
+            badge.textContent='Client awaiting reply';
+            details.append(badge);
+          }
           button.append(initials,details,activity);
         } else {
           button.append(initials,caption);
@@ -986,6 +1033,32 @@ export function attachStaffChat({getContext, request, updateOutbox, verifyDevice
     if (!filtered.length) people.textContent = roster.length ? 'No groups match this filter.' : 'No groups assigned yet.';
   }
 
+  const findColleague=panel.querySelector('[data-find-colleague]');
+  findColleague.onclick=()=>{
+    const context=matchContext();
+    if (!context?.canFindStaff) return;
+    const field=document.createElement('input');
+    field.placeholder='Exact staff email or phone';
+    field.setAttribute('aria-label','Exact staff email or phone');
+    const output=document.createElement('div');
+    prompt('Find staff in this office',[field,button('Search',async ()=>{
+      try {
+        const person=await request(context,'staffChatLookup',{query:field.value});
+        if (matchContext()?.scope!==context.scope || !output.isConnected) return;
+        output.replaceChildren(person?button('Message '+person.name,async ()=>{
+          try {
+            const {id}=await request(context,'staffChatDirect',{target:person.id});
+            const next=await request(context,'staffChatList');
+            if (matchContext()?.scope!==context.scope || !output.isConnected) return;
+            refreshRoster(next,true);
+            dialog.close();
+            openPerson(id);
+          } catch(error) {report(error);}
+        }):paragraph('No matching staff account in this office.'));
+      } catch(error) {report(error);}
+    }),output]);
+    field.focus();
+  };
   search.oninput = () => refreshRoster(roster,true);
 
   let sending = false;
@@ -1116,6 +1189,7 @@ export function attachStaffChat({getContext, request, updateOutbox, verifyDevice
           row.dataset.messageId = message.id;
           row.classList.toggle('staff-new-message',!before && previousNumber != null && message.number > previousNumber);
           row.tabIndex = 0;
+          if (message.plotCard) {row.classList.add('shared-plot-card');row.style.whiteSpace='pre-line';}
           const fileLink = driveMediaLink(message.body || '');
           row.textContent = (message.sender === 'You' ? '' : message.sender + ': ') + (fileLink ? '' : message.body);
           if (fileLink) {
@@ -1286,6 +1360,7 @@ export function attachStaffChat({getContext, request, updateOutbox, verifyDevice
     mountPage(container) {
       if (!container || !matchContext()) return;
       panel.classList.add('full-chat-page');
+      findColleague.hidden=!matchContext()?.canFindStaff;
       container.append(panel);
       panel.hidden = false;
       void refresh();

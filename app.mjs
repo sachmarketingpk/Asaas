@@ -1,7 +1,7 @@
 import {API_URL,GOOGLE_CLIENT_ID} from './config.mjs';
 import {applyCommand,attendanceByShift,bookingBalance,campaignReport,closingBalances,leadSourceReport,matchingPlots,monthlyPayroll,modules,officeForecast,permitted,planAllows,scheduleBalances,stages} from './core/workspace.mjs';
 import {trialBalance} from './core/ledger.mjs';
-import {getVault,getRecoveryVaults,selectPasswordVault,makeKey,seal,unlock,clearVault,canUseDeviceUnlock,enableDeviceUnlock,removeDeviceUnlock,unlockWithDevice} from './vault.mjs';
+import {getVault,getRecoveryVaults,selectPasswordVault,makeKey,seal,unlock,clearVault,canUseDeviceUnlock,enableDeviceUnlock,removeDeviceUnlock,unlockWithDevice,enableQuickPin,unlockWithQuickPin} from './vault.mjs';
 
 const one = (selector,root=document) => root.querySelector(selector);
 const app = one('#app');
@@ -40,7 +40,7 @@ const statuses = ['Available','On Hold','Booked','Sold'];
 const options = {
   stage:stages,status:['Open','In progress','Done'],source:['Walk-in','Referral','Facebook','Instagram','WhatsApp','Website','Google Business','Other'],
   cash:['cash','bank','jazzcash','easypaisa'],frequency:['monthly','weekly','quarterly'],
-  role:['Admin','Manager','Accountant','Sales Agent','Dealer','Viewer','Client']
+  role:['Admin','Manager','Accountant','Sales Agent','Dealer','Viewer','Client','Chat Only','Chat Client']
 };
 const amountKeys = new Set(['price','salary','budget','amount']);
 const displayDate = value => value ? new Date(value).toLocaleString() : '—';
@@ -139,6 +139,7 @@ function available(id) {return availableFor(id,actor);}
 function availableFor(id,subject) {
   if (['suppliers','stock','purchases'].includes(id)) return false;
   if (saved?.revoked) return id==='health';
+  if (chatOnly(subject)) return id==='staffChat' && canOpenStaffChat(subject);
   if (id === 'dashboard' || ['design','health'].includes(id)) return true;
   if (id === 'staffChat') return canOpenStaffChat(subject);
   if (id === 'visitRequests') return ['Owner','Admin'].includes(subject?.role);
@@ -462,15 +463,16 @@ function groupTabs() {
     '<button class="'+(route===id?'active':'')+'" data-go="'+id+'">'+html(title(id))+'</button>').join('')+'</nav>';
 }
 
+function chatOnly(user=actor) {return ['Chat Only','Chat Client'].includes(user?.role);}
 function canOpenStaffChat(user=actor) {
   return Boolean(user && !saved?.revoked && user.chatEnabled !== false &&
-    ['Owner','Admin','Manager','Accountant','Sales Agent','Viewer'].includes(user.role));
+    ['Owner','Admin','Manager','Accountant','Sales Agent','Viewer','Chat Only','Chat Client'].includes(user.role));
 }
 
 const staffChatOptions = {
   getContext: () => !resumeRequested && key && workspace && session?.token && canOpenStaffChat() ? {
     scope: [versionCounter, workspace.companyId, actor.id, actor.role, session.token].join(':'),
-    version: versionCounter, actorId: actor.id, canManageChat: ['Owner','Admin'].includes(actor.role), companyId: workspace.companyId,
+    version: versionCounter, actorId: actor.id, canFindStaff:actor.role!=='Chat Client', canManageChat: ['Owner','Admin'].includes(actor.role), companyId: workspace.companyId,
     token: session.token, biometric: canUseDeviceUnlock(), outbox: saved.staffChatOutbox ?? []
   } : null,
   openNotifications: phoneNotifications,
@@ -525,7 +527,7 @@ let loginPassword;
 function render({preserve=false}={}) {
   staffChat?.reset();
   if (!workspace || !actor) return;
-  if (!available(route)) route=saved?.revoked?'health':'dashboard';
+  if (!available(route)) route=saved?.revoked?'health':chatOnly()?'staffChat':'dashboard';
   document.title=appName;
   const y=window.scrollY;
   const theme=currentTheme();
@@ -533,6 +535,16 @@ function render({preserve=false}={}) {
   const nav=['Default','Bottom Tab Bar','Floating Dock','Left Sidebar','Icon Rail','Top Tabs','Hamburger Drawer','Command Palette'].includes(theme.nav) ? theme.nav : 'Default';
   const navClass = nav.toLowerCase().replaceAll(' ','-');
   staffChat?.detachPage(route === 'staffChat');
+  if (chatOnly() && route==='staffChat') {
+    app.innerHTML='<main id="main" class="workarea"><header class="topbar"><strong>'+html(workspace.name)+
+      ' · Office Chat</strong><div class="top-actions">'+button('My profile','myProfile')+
+      button('Sign out','logout')+'</div></header><div id="notice"></div>'+
+      '<p class="muted">Your office Owner or Admin can review office conversations.</p><section id="staff-chat-page"></section></main>';
+    if (staffChat) staffChat.mountPage(one('#staff-chat-page'));
+    else void loadStaffChat();
+    statusView();
+    return;
+  }
   app.innerHTML='<div class="shell nav-'+navClass+'">'+sidebar(theme)+'<div class="workarea">'+
     '<header class="topbar"><div class="top-left"><button class="icon-btn menu-toggle" title="All sections" aria-label="All sections" data-go="allSections">'+svg('menu')+'</button>'+
     (workspace.settings.logoVisible!==false&&smallImage(workspace.settings.logo,'Company logo')?'<span class="header-logo">'+smallImage(workspace.settings.logo,'Company logo')+'</span>':'')+
@@ -839,7 +851,8 @@ function dashboard() {
     '<small>'+html(dashboardFrom||dashboardTo ? [dashboardFrom,dashboardTo].filter(Boolean).join(' – ') : 'All dates')+'</small></summary>'+
     '<form id="dashboard-filter" class="dashboard-filter">'+input('from','From date',dashboardFrom,'date')+input('to','To date',dashboardTo,'date')+
     '<div class="head-actions"><button type="submit" class="primary">Apply dates</button>'+
-    button('All dates','clearDashboardDates')+'</div></form></details></div>'+
+    button('All dates','clearDashboardDates')+'</div></form></details>'+
+    (['Owner','Admin'].includes(actor.role)?button('Office overview','officeOverview'):'')+'</div>'+
     dashboardWork()+dashboardFinanceWork()+
     '<div class="dashboard-priority"><div class="metrics">'+visibleStats.filter(([label])=>highlights.has(label)).map(metricCard).join('')+'</div>'+
     (feature?'<div class="overview-focus">'+(layout!=='slate'&&available('payments')?dashboardCollections(stats.receipts,stats.collections):'')+
@@ -1322,14 +1335,21 @@ function clientProfile(row,tab='overview') {
   const bookingIds=new Set(bookings.map(entry=>entry.id));
   const receipts=workspace.payments.filter(entry=>bookingIds.has(entry.booking));
   const documents=active('documents').filter(entry=>entry.values.client===id);
-  const tabs=[['overview','Overview'],['bookings','Bookings'],['payments','Payments'],['documents','Documents'],['timeline','Timeline']];
+  const visits=available('salesVisits')?active('salesVisits').filter(entry=>entry.values.client===id)
+    .sort((a,b)=>String(b.values.due).localeCompare(String(a.values.due))):[];
+  const tabs=[...(available('salesVisits')?[['visits','Plot visits']]:[]),['overview','Overview'],['bookings','Bookings'],['payments','Payments'],['documents','Documents'],['timeline','Timeline']];
   let content;
-  if (tab==='bookings') content=sections(bookings,['Property','Sale','Paid','Balance'],entry=>tr(actionLink(info('inventory',entry.item),'bookingDetail:'+entry.id),html(amount(entry.net)),html(amount(entry.paid)),html(amount(bookingBalance(entry)))));
+  if (tab==='visits') content=(permitted(actor,'salesVisits','add')?button('Record plot visit','visitForClient:'+id,true):'')+
+    sections(visits,['Date','Plot','Status','Notes'],entry=>tr(
+      actionLink(entry.values.due,'details:salesVisits:'+entry.id),html(info('inventory',entry.values.item)),
+      html(entry.values.status),html(entry.values.notes||'—')));
+  else if (tab==='bookings') content=sections(bookings,['Property','Sale','Paid','Balance'],entry=>tr(actionLink(info('inventory',entry.item),'bookingDetail:'+entry.id),html(amount(entry.net)),html(amount(entry.paid)),html(amount(bookingBalance(entry)))));
   else if (tab==='payments') content=sections(receipts,['Date','Amount'],entry=>tr(html(entry.date),html(amount(entry.amount))));
   else if (tab==='documents') content=sections(documents,['Document'],entry=>tr(actionLink(entry.values.name,'details:documents:'+entry.id)));
   else if (tab==='timeline') {
     const events=[...bookings.map(entry=>[entry.date,'Booking · '+info('inventory',entry.item),'bookingDetail:'+entry.id]),
-      ...receipts.map(entry=>[entry.date,'Payment · '+amount(entry.amount),'bookingDetail:'+entry.booking])];
+      ...receipts.map(entry=>[entry.date,'Payment · '+amount(entry.amount),'bookingDetail:'+entry.booking]),
+      ...visits.map(entry=>[entry.values.due,'Plot visit · '+info('inventory',entry.values.item),'details:salesVisits:'+entry.id])];
     events.sort((a,b)=>String(b[0]).localeCompare(String(a[0])));
     content=sections(events,['Date','Activity'],([date,label,go])=>tr(html(date),actionLink(label,go)));
   } else content=list(Object.entries(modules.clients.fields).filter(([key])=>v[key]).map(([key,label])=>[label,v[key]]));
@@ -1340,6 +1360,7 @@ function clientProfile(row,tab='overview') {
     '<div class="dialog-actions">'+(row.enquiryOrigin && available('enquiries')
       ?button('Original enquiry','details:enquiries:'+row.enquiryOrigin.id):'')+(canExport('clients')?button('Statement PDF','statement:clients:'+id):'')+
     (permitted(actor,'clients','delete')?button('Move to recycle bin','delete:clients:'+id):'')+
+    (['Owner','Admin'].includes(actor.role)?button('Assign / transfer chat','assignClientChat:'+id)+button('Share selected plot','shareClientPlot:'+id):'')+
     (permitted(actor,'clients','edit')?button('Edit client','edit:clients:'+id,true):'')+'</div>');
 }
 
@@ -1379,6 +1400,15 @@ function recordDetail(section,id) {
     }
   }
   if (section==='dealers') {
+    if (available('inventory')) {
+      const linked=active('inventory').filter(item=>item.values.dealer===id);
+      extra+='<h3>Dealer inventory</h3>'+sections(linked,['Plot','Project / location','Size','Status','Price'],item=>tr(
+        actionLink(item.values.name,'details:inventory:'+item.id),
+        html([item.values.project,item.values.location].filter(Boolean).join(' · ')||'—'),
+        html(item.values.size||'—'),tag(plotStatus(item)),html(item.values.price||'—')));
+      if (permitted(actor,'inventory','add')) extra+=button('Add dealer plot','plotForDealer:'+id,true);
+    }
+
     const rows=workspace.bookings.filter(booking=>booking.dealer===id);
     extra += '<h3>Bookings</h3>'+sections(rows,['Item','Price','Paid','Balance'],booking=>tr(
       actionLink(info('inventory',booking.item),'bookingDetail:'+booking.id),html(amount(booking.net)),
@@ -1684,7 +1714,7 @@ function billingPage() {
 }
 
 function platformPage() {
-  return heading('Platform administration','Review tenant usage and activate manual subscriptions.',button('Refresh','loadPlatform'))+
+  return heading('Platform administration','Review tenant usage and activate manual subscriptions.',button('Refresh','loadPlatform')+button('Create private office','createOffice',true))+
     '<section class="panel">'+sections(superRows??[],['Company','Users','Records','Plan','Expiry','Pending',''],
       row=>tr(html(row.name),html(row.users),html(row.records),html(row.subscription.plan),
       html(displayDate(row.subscription.expires)),html(row.subscription.request?.plan||'—'),
@@ -1697,7 +1727,8 @@ function page() {
   switch (route) {
     case 'dashboard': return actor.role==='Client' ? buyerPortal() : dashboard();
     case 'visitRequests': return heading('Visit Requests','Review visit dates requested by buyers.',button('WhatsApp setup status','visitWhatsAppStatus'))+visitRequestsTable(true);
-    case 'staffChat': return heading('Staff Chat','')+'<section id="staff-chat-page"></section>';
+    case 'staffChat': return heading('Staff Chat','Your office Owner or Admin can review office conversations.',
+      ['Owner','Admin'].includes(actor.role)?button('Staff Work Report','staffWorkReport')+button('Office overview','officeOverview'):'')+'<section id="staff-chat-page"></section>';
     case 'booking': return bookingsPage();
     case 'payments': return paymentsPage();
     case 'commissions': return commissionsPage();
@@ -1841,7 +1872,7 @@ async function membersDialog() {
   const rows=await api('members',{companyId:workspace.companyId});
   showDialog('Workspace users',sections(rows,['Email','Role','Access',''],row=>tr(html(row.email),tag(row.role),
     html(row.disabled?'Disabled':'Active'),row.role==='Owner'?'':actionLink('Edit','member:'+encodeURIComponent(row.email)+':'+row.role+
-      ':'+(row.disabled?'yes':'no')+':'+encodeURIComponent(row.clientId || '')+':'+encodeURIComponent(row.dealerId || ''))))+ '<div class="dialog-actions">'+button('Invite user','member',true)+'</div>');
+      ':'+(row.disabled?'yes':'no')+':'+encodeURIComponent(row.clientId || '')+':'+encodeURIComponent(row.dealerId || ''))))+ '<div class="dialog-actions">'+button('Invite user','member',true)+button('Staff signup link','chatSignupLink')+'</div>');
 }
 
 function roleAccessPreview(role,disabled=false) {
@@ -1912,7 +1943,7 @@ function memberForm(email='',role='Sales Agent',disabled='no',clientId='',dealer
     'The member can sign in with the email address you enter here.',
     input('email','Email',email,'email','required')+select('role','Role',options.role,role)+
     select('disabled','Disable access',[['no','No'],['yes','Yes']],disabled)+
-    select('clientId','Client portal record',choices('clients'),clientId,'Only for Client role')+
+    select('clientId','Client portal record',choices('clients'),clientId,'For Client or Chat Client')+
     select('dealerId','Dealer profile',choices('dealers'),dealerId,'Only for Dealer role')+
     roleAccessField(role,disabled==='yes'),async data=>{
       await api('changeMember',{...data,disabled:data.disabled==='yes',companyId:workspace.companyId});
@@ -2303,7 +2334,24 @@ async function action(raw) {
     (profilePhoto()?button('Remove photo','removeProfilePhoto'):'')+
     
     ((actor.role==='Owner'||canOpenStaffChat())?button('Phone notifications','phoneNotifications',true):'')+
-    button('Lock workspace','lock')+button('Sign out','logout')+'</div>');
+    button('Set 6-digit device PIN','quickPinSetup')+button('Lock workspace','lock')+button('Sign out','logout')+'</div>');
+  if (verb==='quickPinSetup') return formPanel('Set 6-digit device PIN','Use on a trusted device. Confirm your current account password.',
+    input('password','Current account password','','password','required autocomplete="current-password"')+
+    input('pin','New device PIN','','password','required pattern="[0-9]{6}" maxlength="6" inputmode="numeric" autocomplete="new-password"')+
+    input('confirmPin','Confirm PIN','','password','required pattern="[0-9]{6}" maxlength="6" inputmode="numeric" autocomplete="new-password"'),
+    async data=>{
+      if(data.pin!==data.confirmPin) throw new Error('PINs do not match.');
+      await pendingSave;
+      if(writing||syncRunning||!key||!saved) throw new Error('Wait for sync to finish and try again.');
+      writing=true;
+      try {
+        const vault=await getVault();
+        if (!vault || vault.generation!==generation) throw new Error('Reopen the workspace and try again.');
+        generation=await enableQuickPin(data.pin,data.password,vault);
+        localStorage.setItem(quickPinAccount,JSON.stringify([actor.email,workspace.companyId]));
+        toast('Device PIN saved');
+      } finally {writing=false;}
+    });
   if (verb==='editDisplayName') return formPanel('Change display name','This name appears in your dashboard greeting and Staff Chat.',
     input('name','Display name',displayName(),'text','required maxlength="60" autocomplete="name"'),
     async ({name})=>{await command({type:'displayName',name});});
@@ -2392,6 +2440,16 @@ async function action(raw) {
         await command({type:verb,item:first,minutes:Number(data.minutes)});
         toast('Hold requested. Check sync for confirmation.');
       },{label:'Request hold'});
+  }
+  if (verb==='plotForDealer') {
+    if (!available('dealers') || !active('dealers').some(row=>row.id===first)) throw new Error('Dealer unavailable');
+    return recordForm('inventory',undefined,{dealer:first,status:'Available'});
+  }
+  if (verb==='visitForClient') {
+    const row=available('clients') && active('clients').find(entry=>entry.id===first);
+    if (!row) throw new Error('Client unavailable');
+    return recordForm('salesVisits',undefined,{client:first,name:'Plot visit · '+row.values.name,due:today(),status:'Completed'},
+      ()=>clientProfile(row,'visits'));
   }
   if (verb==='dealFileFor') return recordForm('dealFiles',null,{booking:first});
   if (verb==='officeReview') {
@@ -2558,12 +2616,35 @@ async function action(raw) {
   }
   if (verb==='member') return memberForm(first?decodeURIComponent(first):'',second,third,decodeURIComponent(fourth || ''),decodeURIComponent(fifth || ''));
   if (verb==='membersList') return membersDialog();
+  if (verb==='chatSignupLink') return showDialog('Staff signup link',
+    '<p>Share this private link with your hires. Verified accounts start with Chat Only access. The link expires after seven days or 20 new accounts.</p>'+
+    button('Generate or replace link','generateChatSignupLink',true)+button('Disable signup link','revokeChatSignupLink'));
+  if (verb==='generateChatSignupLink') {
+    const result=await api('chatSignupLink',{companyId:workspace.companyId});
+    const link=new URL(location.pathname,location.origin);
+    link.searchParams.set('officeJoin',result.signupKey);
+    return showDialog('Private staff signup link','<p>Send this link to staff you want in this office.</p>'+
+      '<label>Signup link<input readonly value="'+html(link.href)+'"></label>');
+  }
+  if (verb==='revokeChatSignupLink') {
+    await api('chatSignupLink',{companyId:workspace.companyId,revoke:true});
+    closeDialog(true);
+    return toast('Staff signup link disabled.');
+  }
   if (verb==='billingPayment') return formPanel('Submit manual payment','Enter the payment reference and attach proof.',
     select('plan','Requested plan',['Basic','Pro','Enterprise'])+select('method','Payment method',['JazzCash','Easypaisa','Bank transfer'])+
     input('reference','Payment reference','','text','required')+input('proof','Screenshot or PDF','','file',
       'accept="application/pdf,image/png,image/jpeg,image/webp" required'),async data=>{
       await command({...data,type:'billingRequest',proof:await readFile(data.proof,data.proof?.type?.startsWith('image/'))});
       toast('Payment submitted for review');
+    });
+  if (verb==='createOffice' && session?.superAdmin) return formPanel('Create private office',
+    'The assigned owner can sign in and invite users to this office.',
+    input('name','Office name','','text','required maxlength="100"')+
+    input('ownerEmail','Office owner email','','email','required'),async data=>{
+      await api('createWorkspace',data);
+      toast('Office created');
+      await action('loadPlatform');
     });
   if (verb==='loadPlatform') {
     superRows=await api('superList');
@@ -2691,6 +2772,42 @@ async function action(raw) {
       '<div class="dialog-actions">'+button('Create / rotate key','leadConnection:'+first+':rotate',true)+
       (result.enabled?button('Disable key','leadConnection:'+first+':disable'):'')+'</div>');
   }
+  if (verb==='assignClientChat') {
+    const client=active('clients').find(row=>row.id===first);
+    if (!client || !['Owner','Admin'].includes(actor.role)) throw new Error('Client unavailable');
+    const companyId=workspace.companyId;
+    const current=await api('staffChatClientAssignment',{companyId,clientId:first});
+    return formPanel('Assign / transfer chat','The new staff member starts with new messages. The client and office reviewers keep their history.',
+      select('target','Staff member',current.staff.map(user=>[user.id,user.name]),current.current,'Select staff')+
+      '<div class="wide">'+sections(current.history,['When','Previous','Assigned to','Changed by'],row=>tr(
+        html(displayDate(row.at)),html(row.from),html(row.to),html(row.by)))+'</div>',async data=>{
+      await api('staffChatClientAssignment',{companyId,clientId:first,target:data.target,version:current.version});
+      toast('Client chat assignment saved');
+    },{afterSave:()=>clientProfile(client)});
+  }
+  if (verb==='shareClientPlot' && ['Owner','Admin'].includes(actor.role)) {
+    const companyId=workspace.companyId;
+    const assignment=await api('staffChatClientAssignment',{companyId,clientId:first});
+    if (!assignment.threadId || !assignment.current) throw new Error('Assign this client chat before sharing a plot');
+    return formPanel('Share selected plot','Only the selected plot name, project, location, size and price are sent to this client chat.',
+      select('plotId','Plot',choices('inventory'),'','Select plot'),async data=>{
+      await api('staffChatSharePlot',{companyId,peer:assignment.threadId,version:assignment.version,
+        plotId:data.plotId,messageId:crypto.randomUUID()});
+      toast('Plot shared in client chat');
+    },{label:'Share plot'});
+  }
+  if (verb==='officeOverview' && ['Owner','Admin'].includes(actor.role)) {
+    const rows=await api('officeOverview');
+    return showDialog('Office overview','<p class="muted">Visits and bookings are for this month. Replies and overdue follow-ups show current workload.</p>'+
+      sections(rows,['Office','Client chats awaiting reply','Overdue follow-ups','Completed visits','Bookings'],row=>tr(
+        html(row.name),html(row.pending),html(row.overdue),html(row.visits),html(row.bookings))));
+  }
+  if (verb==='staffWorkReport') {
+    const rows=await api('staffChatWorkReport',{companyId:workspace.companyId});
+    return showDialog('Staff Work Report','<p class="muted">Chat figures cover current assignments. Visits and bookings cover this month and are counted for the staff who recorded them.</p>'+
+      sections(rows,['Staff','Assigned','Chats replied','Client waiting','Overdue follow-ups','Completed visits','Bookings'],row=>tr(
+        html(row.name),html(row.assigned),html(row.replied),html(row.waiting),html(row.overdue),html(row.visits),html(row.bookings))));
+  }
   if (verb==='clientTab') {
     const row=active('clients').find(entry=>entry.id===first);
     if (!row || !available('clients')) throw new Error('Client unavailable');
@@ -2758,6 +2875,7 @@ async function action(raw) {
     await pendingSave;
     while (writing && current === versionCounter) await new Promise(resolve=>setTimeout(resolve,20));
     if (current !== versionCounter || !key) return;
+    try {localStorage.removeItem(quickPinAccount);} catch {}
     scheduleLock();
     if (navigator.onLine) void api('logout',{companyId,deviceId},oldSession?.token).catch(()=>{});
     if ('serviceWorker' in navigator) void navigator.serviceWorker.getRegistration().then(async registration=>{
@@ -2788,7 +2906,9 @@ function authView(mode,message='') {
   themeApply({});
   const signedOut = mode === 'signin';
   const recovering = signedOut && resetPasswordMode;
-  const inputs = mode === 'choose' ?
+  const inputs = mode==='quickPin' ?
+    input('pin','6-digit device PIN','','password','required pattern="[0-9]{6}" maxlength="6" inputmode="numeric" autocomplete="off"') :
+    mode === 'choose' ?
     select('company','Workspace',workspaceChoices.map(row=>[row.id,row.name]),workspaceChoices[0]?.id || '') :
     mode === 'resetPassword' ?
       (signupMode ? input('fullName','Full name','','text','required maxlength="100" autocomplete="name"')+
@@ -2797,9 +2917,9 @@ function authView(mode,message='') {
     input('email','Gmail address',authEmail,'email','required autocomplete="username"')+
       (recovering ? (emailRequested?input('code','6-digit email code','','text','required pattern="[0-9]{6}" inputmode="numeric" autocomplete="one-time-code"'):'') :
         input('password','Password','','password','required minlength="12" autocomplete="current-password"'));
-  const primary = mode==='choose' ? 'Continue' : mode==='resetPassword' ? 'Save password and log in' :
+  const primary = mode==='quickPin' ? 'Unlock workspace' : mode==='choose' ? 'Continue' : mode==='resetPassword' ? 'Save password and log in' :
     recovering ? (emailRequested ? 'Verify code' : 'Email me a code') : 'Log in';
-  const title = mode==='choose' ? 'Choose a workspace' : mode==='resetPassword' ? 'Set your password' :
+  const title = mode==='quickPin' ? 'Unlock Asaas' : mode==='choose' ? 'Choose a workspace' : mode==='resetPassword' ? 'Set your password' :
     recovering ? (signupMode ? 'Create account' : 'Verify your email') : 'Welcome back';
   app.innerHTML='<main id="main" class="auth"><section class="auth-card"><div class="auth-brand">'+
     installControl()+'<img alt="" src="'+appIcon+'"><div><b>'+html(appName)+'</b></div></div>'+
@@ -2809,6 +2929,7 @@ function authView(mode,message='') {
     '<button class="primary" type="submit">'+primary+'</button></form>'+
     (signedOut&&!recovering?'<button class="text-button" type="button" id="create-account">Create account</button>':'')+
     (signedOut&&!recovering?'<button class="text-button" type="button" id="forgot-password">Forgot password?</button>':'')+
+    (mode==='quickPin'?'<button class="text-button" type="button" data-go="accountLogin">Use email and password</button>':'')+
     (recovering || mode==='resetPassword'?'<button class="text-button" type="button" data-go="accountLogin">Back to login</button>':'')+
     '</div></section></main>';
 
@@ -2868,14 +2989,24 @@ async function enroll(id,initialWorkspace) {
   enter({fresh:true});
 }
 
-async function initialize() {
+const quickPinAccount='asaas-quick-pin-account';
+async function initialize(offerPin=true) {
   resumeRequested=false;
   signupMode=false;
   resetPasswordMode=false;
   emailRequested=false;
   loginPassword=undefined;
   lockQueued=false;
-  authView('signin');
+  if (offerPin) {
+    try {
+      const account=JSON.parse(localStorage.getItem(quickPinAccount));
+      if (Array.isArray(account) && account.length===2 && account.every(value=>typeof value==='string')) {
+        selectPasswordVault(...account);
+        if ((await getVault())?.fastPin && !key) return authView('quickPin');
+      }
+    } catch {}
+  }
+  if(!key) authView('signin');
 }
 
 function reopenVault(vault,output) {
@@ -2927,7 +3058,7 @@ function enter({fresh=false}={}) {
     onlineError='Workspace access denied';
   } else {
     route=location.hash.slice(1)||'dashboard';
-    if (!available(route)) route=saved?.revoked?'health':'dashboard';
+    if (!available(route)) route=saved?.revoked?'health':chatOnly()?'staffChat':'dashboard';
   }
   if (route!=='dashboard'&&!historyReady) {
     const launch=route;
@@ -2981,12 +3112,30 @@ document.addEventListener('submit',async event=>{
         alerts:{enabled:data.enabled==='yes',body:data.body,newLead:data.newLead==='yes',plotMatches:data.plotMatches==='yes',newFollowup:data.newFollowup==='yes',ownerFollowupDue:data.ownerFollowupDue==='yes'}});
       render();return toast('Alert settings saved');
     }
+    if (form.dataset.mode==='quickPin') {
+      if (Date.now()<nextPin) throw new Error('Too many tries. Wait a minute or use your account password.');
+      const vault=await getVault();
+      let output;
+      try {output=await unlockWithQuickPin(data.pin,vault);}
+      catch (error) {
+        if (++pinTries>=5) {nextPin=Date.now()+60000;pinTries=0;}
+        throw error;
+      }
+      if (!form.isConnected || (await getVault())?.generation!==vault.generation) return;
+      if (output.data.revoked || !output.data.session?.until ||
+          Math.min(output.data.session.until,output.data.leaseUntil)<=Date.now()) {
+        await initialize(false);
+        return authError('Your session expired. Sign in with your account password.');
+      }
+      return reopenVault(vault,output);
+    }
     if (form.dataset.mode==='signin') {
       authEmail=data.email.trim().toLowerCase();
       if (resetPasswordMode) {
         if (emailRequested) await signedIn(await api('verifyEmail',{email:authEmail,code:data.code},null));
         else {
-          await api('startEmail',{email:authEmail},null);
+          const signupKey=signupMode ? new URL(location.href).searchParams.get('officeJoin') : null;
+          await api('startEmail',{email:authEmail,...(signupKey?{signupKey}:{})},null);
           emailRequested=true;authView('signin');
         }
         return;
@@ -3001,6 +3150,11 @@ document.addEventListener('submit',async event=>{
       const profile = signupMode ? {fullName:data.fullName,dob:data.dob} : undefined;
       await api('setPassword',{password:data.password,profile});
       signupMode=false;resetPasswordMode=false;emailRequested=false;
+      const cleanUrl=new URL(location.href);
+      if (cleanUrl.searchParams.has('officeJoin')) {
+        cleanUrl.searchParams.delete('officeJoin');
+        history.replaceState(history.state,'',cleanUrl);
+      }
       loginPassword=data.password;
       if (workspaceChoices.length===1) await enroll(workspaceChoices[0].id);
       else authView('choose');
@@ -3055,7 +3209,7 @@ document.addEventListener('click',event=>{
   }
   if (target.dataset.go==='deviceUnlock') {void useDeviceUnlock(target);return;}
   if (target.dataset.go==='dialogClose') return closeDialog();
-  if (target.dataset.go==='accountLogin') {void initialize();return;}
+  if (target.dataset.go==='accountLogin') {void initialize(false);return;}
   if (!workspace || !key) return;
   void action(target.dataset.go).catch(error=>toast(errorText(error)));
 });

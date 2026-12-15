@@ -102,7 +102,7 @@ async function api(action,extra={},token=session?.token) {
   if (!navigator.onLine) throw new Error('You are offline');
   if (!API_URL) throw new Error('This web build needs an Apps Script deployment URL in config.mjs');
   const response = await fetch(API_URL,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},
-    credentials:'omit',body:JSON.stringify({action,token,...extra}),signal:AbortSignal.timeout(18000)});
+    credentials:'omit',body:JSON.stringify({action,token,...extra}),signal:AbortSignal.timeout(['startEmail','publicChatCode','publicChatVerify'].includes(action) ? 50000 : 18000)});
   if (!response.ok) throw new Error('Cloud request failed (' + response.status + ')');
   const payload = await response.json();
   if (!payload.ok) throw new Error(payload.error);
@@ -2941,7 +2941,9 @@ function authView(mode,message='',notice='') {
     '<button class="primary" type="submit">'+primary+'</button>'+
     (recovering&&emailRequested?'<button class="text-button" type="button" id="resend-email-code">Resend code</button>'+
       '<button class="text-button" type="button" id="change-email">Change email</button>':'')+'</form>'+
-    (signedOut&&!recovering?'<button class="text-button" type="button" id="create-account">Create account</button>':'')+
+    (signedOut&&!recovering?'<button class="text-button" type="button" id="create-account">Create account</button>'+
+      '<button class="text-button" type="button" id="public-chat-login">Friends Chat sign in</button>'+
+      '<button class="text-button" type="button" id="office-create-account">Office staff signup</button>':'')+
     (signedOut&&!recovering?'<button class="text-button" type="button" id="forgot-password">Forgot password?</button>':'')+
     (mode==='quickPin'?'<button class="text-button" type="button" data-go="accountLogin">Use email and password</button>':'')+
     (recovering || mode==='resetPassword' || mode==='retryWorkspace'?'<button class="text-button" type="button" data-go="accountLogin">Back to login</button>':'')+
@@ -2955,7 +2957,17 @@ function authError(message) {
 async function requestAuthEmail(form) {
   const signupKey=signupMode ? new URL(location.href).searchParams.get('officeJoin') : null;
   const isSignup=signupMode;
-  const result=await api('startEmail',{email:authEmail,signup:isSignup,...(signupKey?{signupKey}:{})},null);
+  let result;
+  try {
+    result=await api('startEmail',{email:authEmail,signup:isSignup,...(signupKey?{signupKey}:{})},null);
+  } catch (error) {
+    if (error.name!=='TimeoutError') throw error;
+    if (form.isConnected) {
+      emailRequested=true;
+      authView('signin','','The server took too long to confirm. If the code arrives in Gmail or Spam, enter it here. Otherwise, use Resend code.');
+    }
+    return;
+  }
   if (!form.isConnected) return;
   if (isSignup && result?.emailAccepted!==true) {
     throw new Error('The server did not confirm the signup email. Ask the office owner to check the Apps Script deployment.');
@@ -3173,7 +3185,10 @@ document.addEventListener('submit',async event=>{
           }
           await signedIn(verified);
         }
-        else await requestAuthEmail(form);
+        else {
+          if (submit) submit.textContent='Requesting code…';
+          await requestAuthEmail(form);
+        }
         return;
       }
       if (submit) submit.textContent='Checking password…';
@@ -3223,7 +3238,7 @@ document.addEventListener('submit',async event=>{
 });
 
 document.addEventListener('click',event=>{
-  const target=event.target.closest('[data-go],#change-email,#cancel-reconnect,#password-mode,#forgot-password,#create-account,#staff-code-mode,#resend-email-code');
+  const target=event.target.closest('[data-go],#change-email,#cancel-reconnect,#password-mode,#forgot-password,#create-account,#staff-code-mode,#resend-email-code,#public-chat-login,#office-create-account');
   if (!target) return;
   if (target.id==='staff-code-mode') {
     authEmail=one('[name=email]')?.value ?? authEmail;
@@ -3231,9 +3246,18 @@ document.addEventListener('click',event=>{
     resetPasswordMode=passwordMode=emailRequested=false;
     authView('signin');return;
   }
-  if (target.id==='forgot-password' || target.id==='create-account') {
+  const fromInvite=new URL(location.href).searchParams.has('officeJoin');
+  if (target.id==='public-chat-login' || (target.id==='create-account' && !fromInvite)) {
+    target.disabled=true;
+    void import('./public-chat.mjs').then(({openPublicChat})=>{
+      if (target.isConnected) openPublicChat(app,{api,createAccount:target.id==='create-account',exit:()=>void initialize(false)});
+    }).catch(error=>{if(target.isConnected)authError(errorText(error));})
+      .finally(()=>{target.disabled=false;});
+    return;
+  }
+  if (['forgot-password','create-account','office-create-account'].includes(target.id)) {
     authEmail=one('[name=email]')?.value ?? authEmail;
-    signupMode=target.id==='create-account';resetPasswordMode=true;passwordMode=false;emailRequested=false;
+    signupMode=target.id!=='forgot-password';resetPasswordMode=true;passwordMode=false;emailRequested=false;
     authView('signin');return;
   }
   if (target.id==='password-mode') {

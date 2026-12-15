@@ -142,6 +142,7 @@ const defaults = [
 
 export function permitted(actor, section, action) {
   if (!actor || actor.disabled) return false;
+  if (['Chat Only','Chat Client'].includes(actor.role)) return false;
   if (section==='officePayments') return ['Owner','Admin'].includes(actor.role) || (actor.role==='Accountant' && action==='view');
   if (section==='dealFiles') return !['Client','Dealer'].includes(actor.role) &&
     (['Owner','Admin'].includes(actor.role) || (['Manager','Accountant','Sales Agent'].includes(actor.role) && action==='view'));
@@ -370,10 +371,10 @@ function recordCommand(state, actor, cmd, now) {
     if (cmd.section==='salesVisits') {
       const lead = active(state.collections.leads,values.lead);
       const client = active(state.collections.clients,values.client);
-      if (!lead || !client || !visible(actor,'leads',lead,state) || !visible(actor,'clients',client,state) ||
+      if ((values.lead && (!lead || !visible(actor,'leads',lead,state))) || !client || !visible(actor,'clients',client,state) ||
           !active(state.collections.inventory,values.item) || !reviewDate(values.due) ||
           !['Planned','Completed','Cancelled'].includes(values.status)) {
-        throw new Error('Select an accessible lead, client, plot, visit date and status');
+        throw new Error('Select an accessible client, plot, visit date and status');
       }
       if (values.status==='Completed' && values.due>new Date(now+5*3600000).toISOString().slice(0,10)) {
         throw new Error('A future visit cannot be completed');

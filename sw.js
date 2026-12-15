@@ -1,5 +1,5 @@
-const CACHE = 'crm-shell-v90-signup-flow-fixes';
-const SHELL = ['./','./index.html','./style.css','./config.mjs','./app.mjs','./vault.mjs','./staff-chat.mjs','./staff-call.mjs','./movable-bubble.mjs',
+const CACHE = 'crm-shell-v93-friends-chat-switch';
+const SHELL = ['./','./index.html','./style.css','./config.mjs','./app.mjs','./public-chat.mjs','./vault.mjs','./staff-chat.mjs','./staff-call.mjs','./movable-bubble.mjs',
   './pdf.mjs','./documents-vendor.mjs','./spreadsheets-vendor.mjs','./scan-vendor.mjs','./core/workspace.mjs','./core/sales.mjs','./core/ledger.mjs','./core/sync.mjs',
   './manifest.webmanifest','./mark.svg','./icon-192.png','./icon-512.png'];
 const configURL = new URL('./config.mjs',self.registration.scope).href;

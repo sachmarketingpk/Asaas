@@ -1084,3 +1084,17 @@ body{background:radial-gradient(ellipse at 88% 5%,var(--page-glow,transparent),t
  dialog[open]:has(.print-receipt) :not(.print-receipt):not(:has(.print-receipt)):not(.print-receipt *){display:none!important}
  dialog[open]:has(.print-receipt)::backdrop{background:none}
 }
+
+.friends-chat { max-width: 1000px; margin: 0 auto; padding: 1rem; }
+.friends-chat header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.friends-chat-layout { display: grid; grid-template-columns: minmax(0, 280px) minmax(0, 1fr); gap: 1rem; margin-top: 1rem; }
+.friends-chat-layout > * { min-width: 0; padding: 1rem; border: 1px solid #d7ddea; border-radius: 12px; background: #fff; }
+.friends-chat form { display: grid; gap: .6rem; max-width: 36rem; margin: .75rem 0; }
+.friends-chat label { display: grid; gap: .3rem; }
+.friends-chat button { margin: .125rem; padding: .45rem .7rem; }
+.friends-chat nav { display: grid; gap: .3rem; }
+.friends-messages { min-height: 10rem; max-height: 55vh; overflow: auto; list-style: none; padding: 0; }
+.friends-messages li { width: fit-content; max-width: 88%; padding: .6rem .8rem; margin: .4rem 0; border-radius: 10px; background: #eef2f9; white-space: pre-wrap; overflow-wrap: anywhere; }
+.friends-messages li.mine { margin-left: auto; background: #dceef1; }
+.friends-messages small { display: block; opacity: .78; }
+@media (max-width: 680px) { .friends-chat-layout { grid-template-columns: 1fr; } }

@@ -472,7 +472,7 @@ function canOpenStaffChat(user=actor) {
 const staffChatOptions = {
   getContext: () => !resumeRequested && key && workspace && session?.token && canOpenStaffChat() ? {
     scope: [versionCounter, workspace.companyId, actor.id, actor.role, session.token].join(':'),
-    version: versionCounter, actorId: actor.id, canFindStaff:actor.role!=='Chat Client', canManageChat: ['Owner','Admin'].includes(actor.role), companyId: workspace.companyId,
+    version: versionCounter, actorId: actor.id, canFindStaff:actor.role!=='Chat Client' && !actor.restrictStaffLookup, canFollowup:actor.role!=='Chat Client', canManageChat: ['Owner','Admin'].includes(actor.role), companyId: workspace.companyId,
     token: session.token, biometric: canUseDeviceUnlock(), outbox: saved.staffChatOutbox ?? []
   } : null,
   openNotifications: phoneNotifications,
@@ -1872,7 +1872,8 @@ async function membersDialog() {
   const rows=await api('members',{companyId:workspace.companyId});
   showDialog('Workspace users',sections(rows,['Email','Role','Access',''],row=>tr(html(row.email),tag(row.role),
     html(row.disabled?'Disabled':'Active'),row.role==='Owner'?'':actionLink('Edit','member:'+encodeURIComponent(row.email)+':'+row.role+
-      ':'+(row.disabled?'yes':'no')+':'+encodeURIComponent(row.clientId || '')+':'+encodeURIComponent(row.dealerId || ''))))+ '<div class="dialog-actions">'+button('Invite user','member',true)+button('Staff signup link','chatSignupLink')+'</div>');
+      ':'+(row.disabled?'yes':'no')+':'+encodeURIComponent(row.clientId || '')+':'+encodeURIComponent(row.dealerId || ''))))+ '<div class="dialog-actions">'+button('Invite user','member',true)+button('Staff signup link','chatSignupLink')+
+    (actor.role==='Owner'?button('Main-link signup','mainChatSignup'):'')+'</div>');
 }
 
 function roleAccessPreview(role,disabled=false) {
@@ -2616,6 +2617,16 @@ async function action(raw) {
   }
   if (verb==='member') return memberForm(first?decodeURIComponent(first):'',second,third,decodeURIComponent(fourth || ''),decodeURIComponent(fifth || ''));
   if (verb==='membersList') return membersDialog();
+  if (verb==='mainChatSignup') {
+    const companyId=workspace.companyId;
+    const state=await api('mainChatSignup',{companyId});
+    return formPanel('Main-link signup','When enabled, anyone who opens the normal app link can verify email and join this office as Chat Only. Review their access in Manage members.',
+      select('enabled','Main-link signup',[['off','Off'],['on','On']],state.enabled?'on':'off'),
+      async data=>{
+        const next=await api('mainChatSignup',{companyId,enabled:data.enabled==='on'});
+        toast(next.enabled?'Main-link signup is enabled':'Main-link signup is off');
+      });
+  }
   if (verb==='chatSignupLink') return showDialog('Staff signup link',
     '<p>Share this private link with your hires. Verified accounts start with Chat Only access. The link expires after seven days or 20 new accounts.</p>'+
     button('Generate or replace link','generateChatSignupLink',true)+button('Disable signup link','revokeChatSignupLink'));
@@ -3132,10 +3143,17 @@ document.addEventListener('submit',async event=>{
     if (form.dataset.mode==='signin') {
       authEmail=data.email.trim().toLowerCase();
       if (resetPasswordMode) {
-        if (emailRequested) await signedIn(await api('verifyEmail',{email:authEmail,code:data.code},null));
+        if (emailRequested) {
+          const verified=await api('verifyEmail',{email:authEmail,code:data.code},null);
+          if (verified.existingPassword) {
+            signupMode=false;resetPasswordMode=false;emailRequested=false;
+            return authView('signin','Office access added. Sign in with your existing password.');
+          }
+          await signedIn(verified);
+        }
         else {
           const signupKey=signupMode ? new URL(location.href).searchParams.get('officeJoin') : null;
-          await api('startEmail',{email:authEmail,...(signupKey?{signupKey}:{})},null);
+          await api('startEmail',{email:authEmail,signup:signupMode,...(signupKey?{signupKey}:{})},null);
           emailRequested=true;authView('signin');
         }
         return;
@@ -3148,7 +3166,8 @@ document.addEventListener('submit',async event=>{
       await signedIn(account,initialWorkspace);
     } else if (form.dataset.mode==='resetPassword') {
       const profile = signupMode ? {fullName:data.fullName,dob:data.dob} : undefined;
-      await api('setPassword',{password:data.password,profile});
+      const completed=await api('setPassword',{password:data.password,profile});
+      if (completed?.until) session={...session,until:completed.until};
       signupMode=false;resetPasswordMode=false;emailRequested=false;
       const cleanUrl=new URL(location.href);
       if (cleanUrl.searchParams.has('officeJoin')) {

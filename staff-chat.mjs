@@ -274,7 +274,7 @@ export function attachStaffChat({getContext, request, updateOutbox, verifyDevice
   const followupButton=panel.querySelector('[data-chat-followup]');
   function updateFollowupButton(target,context) {
     const item=roster.find(row=>row.id===target);
-    followupButton.hidden=!context?.canFindStaff || !item?.assignedClient ||
+    followupButton.hidden=!context?.canFollowup || !item?.assignedClient ||
       (lockEnabled(context,target) && unlocked!==target);
     followupButton.textContent=item?.followup?.due?'Follow-up · '+item.followup.due:'Follow-up';
   }

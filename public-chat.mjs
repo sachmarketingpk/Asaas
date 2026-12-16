@@ -1,6 +1,6 @@
 const sessionKey='asaas-friends-session';
 
-export function openPublicChat(root,{api,exit,createAccount}) {
+export function openPublicChat(root,{api,exit,createAccount,officeSignup}) {
   root.innerHTML='<main class="friends-chat" aria-label="Asaas Friends Chat"></main>';
   const shell=root.firstElementChild;
   let session=null,profile=null,thread=null,timer=null;
@@ -58,7 +58,12 @@ export function openPublicChat(root,{api,exit,createAccount}) {
     send.type='submit';
     form.append(send);
     const toggle=button(create?'Already have an account? Sign in':'Create account',()=>auth(!create));
-    frame(create?'Create Friends Chat account':'Sign in to Friends Chat',form,toggle);
+    const options=[toggle];
+    if (create && officeSignup) options.push(button('Office staff signup',()=>{
+      clearInterval(timer);
+      officeSignup(email.value.trim().toLowerCase());
+    }));
+    frame(create?'Create Friends Chat account':'Sign in to Friends Chat',form,...options);
     form.onsubmit=event=>{
       event.preventDefault();
       void busy(send,async()=>{

@@ -2941,10 +2941,9 @@ function authView(mode,message='',notice='') {
     '<button class="primary" type="submit">'+primary+'</button>'+
     (recovering&&emailRequested?'<button class="text-button" type="button" id="resend-email-code">Resend code</button>'+
       '<button class="text-button" type="button" id="change-email">Change email</button>':'')+'</form>'+
-    (signedOut&&!recovering?'<button class="text-button" type="button" id="create-account">Create account</button>'+
-      '<button class="text-button" type="button" id="public-chat-login">Friends Chat sign in</button>'+
-      '<button class="text-button" type="button" id="office-create-account">Office staff signup</button>':'')+
-    (signedOut&&!recovering?'<button class="text-button" type="button" id="forgot-password">Forgot password?</button>':'')+
+    (signedOut&&!recovering?'<div class="auth-account-actions">'+
+      '<button class="text-button" type="button" id="create-account">Create account</button>'+
+      '<button class="text-button" type="button" id="forgot-password">Forgot password?</button></div>':'')+
     (mode==='quickPin'?'<button class="text-button" type="button" data-go="accountLogin">Use email and password</button>':'')+
     (recovering || mode==='resetPassword' || mode==='retryWorkspace'?'<button class="text-button" type="button" data-go="accountLogin">Back to login</button>':'')+
     '</div></section></main>';
@@ -3238,7 +3237,7 @@ document.addEventListener('submit',async event=>{
 });
 
 document.addEventListener('click',event=>{
-  const target=event.target.closest('[data-go],#change-email,#cancel-reconnect,#password-mode,#forgot-password,#create-account,#staff-code-mode,#resend-email-code,#public-chat-login,#office-create-account');
+  const target=event.target.closest('[data-go],#change-email,#cancel-reconnect,#password-mode,#forgot-password,#create-account,#staff-code-mode,#resend-email-code');
   if (!target) return;
   if (target.id==='staff-code-mode') {
     authEmail=one('[name=email]')?.value ?? authEmail;
@@ -3247,15 +3246,21 @@ document.addEventListener('click',event=>{
     authView('signin');return;
   }
   const fromInvite=new URL(location.href).searchParams.has('officeJoin');
-  if (target.id==='public-chat-login' || (target.id==='create-account' && !fromInvite)) {
+  if (target.id==='create-account' && !fromInvite) {
     target.disabled=true;
     void import('./public-chat.mjs').then(({openPublicChat})=>{
-      if (target.isConnected) openPublicChat(app,{api,createAccount:target.id==='create-account',exit:()=>void initialize(false)});
+      if (target.isConnected) openPublicChat(app,{api,createAccount:true,exit:()=>void initialize(false),
+        officeSignup:email=>{
+          authEmail=email;
+          signupMode=true;resetPasswordMode=true;passwordMode=false;emailRequested=false;
+          authView('signin');
+        }
+      });
     }).catch(error=>{if(target.isConnected)authError(errorText(error));})
       .finally(()=>{target.disabled=false;});
     return;
   }
-  if (['forgot-password','create-account','office-create-account'].includes(target.id)) {
+  if (['forgot-password','create-account'].includes(target.id)) {
     authEmail=one('[name=email]')?.value ?? authEmail;
     signupMode=target.id!=='forgot-password';resetPasswordMode=true;passwordMode=false;emailRequested=false;
     authView('signin');return;

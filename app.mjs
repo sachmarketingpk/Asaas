@@ -240,6 +240,7 @@ async function saveCommand(partial) {
     workspace = next;
     statusView();
     if (cmd.section === 'clients' && cmd.type === 'upsert') toast('Client saved on this device. Sync pending.');
+    if (cmd.type==='book') toast('Booking saved on this device. Sync pending.');
   } finally { writing = false; }
   if (navigator.onLine) void sync();
   return cmd;
@@ -287,7 +288,21 @@ async function sync(force=false) {
     nextRetry = 0;
     onlineError = '';
     if (!rejected.length && batch.some(cmd => cmd.type === 'upsert' && cmd.section === 'clients' && results.get(cmd.id)?.accepted === true)) toast('Client synced.');
-    if (rejected.length) toast(rejected.length + ' change(s) rejected. Review Health & backup.');
+    const rejectedBookings=rejected.filter(entry=>entry.command.type==='book');
+    const acceptedBookings=batch.filter(cmd=>cmd.type==='book' && results.get(cmd.id)?.accepted===true);
+    if (rejectedBookings.length) {
+      const otherFailures=rejected.length-rejectedBookings.length;
+      const reasons=[...new Set(rejectedBookings.map(entry=>entry.reason))].join(' / ');
+      toast('Booking rejected: '+reasons+(otherFailures ? ' Other changes also failed. Review Health & backup.' : ''));
+    } else if (rejected.length) toast(rejected.length + ' change(s) rejected. Review Health & backup.');
+    else if (acceptedBookings.length) {
+      const outcomes=acceptedBookings.map(cmd=>results.get(cmd.id).bookingOutcome ||
+        (base.bookings?.some(booking=>booking.id===cmd.id) ? 'confirmed' :
+          base.approvals?.some(approval=>approval.id===cmd.id && approval.status==='Pending') ? 'approvalPending' : ''));
+      if (outcomes.every(value=>value==='confirmed')) toast(outcomes.length===1 ? 'Booking confirmed.' : outcomes.length+' bookings confirmed.');
+      else if (outcomes.every(value=>value==='approvalPending')) toast('Discount approval request synced.');
+      else toast('Booking changes synced. Check Bookings or Approvals for the current status.');
+    }
     if (scopeChanged) {closeDialog(true);modal.replaceChildren();}
     if (!modal.open && (result.workspace || rejected.length || scopeChanged)) render({preserve:true});
   } catch (error) {
@@ -1540,12 +1555,12 @@ function clientChoices() {
   return active('clients').map(row=>[row.id,clientLabel(row.id)]);
 }
 
-function bookingForm(clientId='') {
+function bookingForm(clientId='',sourceLeadId='') {
   const visits=active('salesVisits').filter(visit=>visit.values.status==='Completed' &&
-    !workspace.bookings.some(row=>!row.cancelledAt && row.salesVisitId===visit.id));
+    (!sourceLeadId || visit.values.client===clientId) && !workspace.bookings.some(row=>!row.cancelledAt && row.salesVisitId===visit.id));
   formPanel('New booking','Select an available item and set up payment terms.',
-    select('client','Client',clientChoices(),clientId,'Choose client')+
-    (permitted(actor,'clients','add')?'<div>'+button('Add client','bookingClient')+'</div>':'')+
+    (sourceLeadId ? '<div><strong>Client</strong><p>'+html(clientLabel(clientId))+'</p></div>' : select('client','Client',clientChoices(),clientId,'Choose client'))+
+    (!sourceLeadId && permitted(actor,'clients','add')?'<div>'+button('Add client','bookingClient')+'</div>':'')+
     select('item','Available item',active('inventory').filter(item=>plotAvailable(item) || plotHold(item)?.actorId===actor.id).map(row=>[row.id,row.values.name]),'','Choose item')+
     (visits.length ? select('salesVisit','Completed sales visit',visits.map(visit=>[
       visit.id,visit.values.due+' · '+clientLabel(visit.values.client)+' · '+info('inventory',visit.values.item)
@@ -1555,13 +1570,14 @@ function bookingForm(clientId='') {
     select('dealer','Dealer',choices('dealers'),'','Use item assignment')+
     input('date','Booking date',today(),'date','required')+input('count','Number of installments','12','number','required min="1" max="600"')+
     select('frequency','Frequency',options.frequency,'monthly')+input('firstDue','First due date',today(),'date','required'),async data=>{
-      const cmd=await command({...data,type:'book',price:cents(data.price),discount:cents(data.discount),token:cents(data.token),count:Number(data.count)});
-      toast(workspace.approvals?.some(row=>row.id===cmd.id)?'Discount approval requested':'Booking saved');
+      await command({...data,...(sourceLeadId ? {client:clientId,sourceLeadId} : {}),type:'book',
+        price:cents(data.price),discount:cents(data.discount),token:cents(data.token),count:Number(data.count)});
     });
   one('[name=salesVisit]',modal)?.addEventListener('change',event=>{
     const visit=visits.find(row=>row.id===event.target.value);
     if (!visit) return;
-    one('[name=client]',modal).value=visit.values.client;
+    const clientSelect=one('[name=client]',modal);
+    if (clientSelect) clientSelect.value=visit.values.client;
     const item=one('[name=item]',modal);
     item.value=visit.values.item;
     item.dispatchEvent(new Event('change'));
@@ -2470,7 +2486,7 @@ async function action(raw) {
     const linkedId=row.convertedClientId || clientId;
     const linked=active('clients').find(client=>client.id===linkedId);
     if (row.convertedClientId) {
-      if (linked) return bookingForm(linked.id);
+      if (linked) return bookingForm(linked.id,row.id);
       const previousClient=workspace.collections.clients?.find(client=>client.id===linkedId);
       if (!previousClient?.deletedAt) throw new Error('The linked client is unavailable.');
       if (Date.now()-previousClient.deletedAt<=30*86400000) {
@@ -2489,7 +2505,7 @@ async function action(raw) {
             useExisting:true,replaceClientId:linkedId});
           currentLead();
           return client;
-        },{label:'Replace and continue',afterSave:bookingForm});
+        },{label:'Replace and continue',afterSave:client=>bookingForm(client,row.id)});
     }
     const linkClient=(recordId,useExisting)=>command({
       type:'convertWonLead',leadId:row.id,recordId,expectedLeadVersion:row.version,useExisting
@@ -2497,7 +2513,7 @@ async function action(raw) {
     if (linked) {
       await linkClient(linked.id,true);
       currentLead();
-      return bookingForm(linked.id);
+      return bookingForm(linked.id,row.id);
     }
     const matchingPhones=()=>active('clients').filter(client=>isPhoneMatch(client,row.values));
     const phoneMatches=matchingPhones();
@@ -2513,7 +2529,7 @@ async function action(raw) {
       if (!client) throw new Error('Client match changed. Reopen the lead to choose again.');
       await linkClient(client.id,true);
       currentLead();
-      return bookingForm(client.id);
+      return bookingForm(client.id,row.id);
     }
     const chooseExisting=(clients,samePhone)=>showDialog('Choose a client',
       '<p>'+(samePhone ? 'A client already uses this phone number. Choose their record to continue to the booking.' :
@@ -2536,7 +2552,7 @@ async function action(raw) {
     }
     currentLead();
     closeDialog(true);render();
-    return bookingForm(clientId);
+    return bookingForm(clientId,row.id);
   }
   if (verb==='statement') {
     if (!canExport(first)) throw new Error('Export permission denied');

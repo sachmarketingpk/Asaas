@@ -1,4 +1,4 @@
-const CACHE = 'crm-shell-v105-expired-client-recovery';
+const CACHE = 'crm-shell-v106-booking-confirmation';
 const SHELL = ['./','./index.html','./style.css','./config.mjs','./app.mjs','./public-chat.mjs','./vault.mjs','./client-contacts.mjs','./staff-chat.mjs','./staff-call.mjs','./movable-bubble.mjs',
   './pdf.mjs','./documents-vendor.mjs','./spreadsheets-vendor.mjs','./scan-vendor.mjs','./core/workspace.mjs','./core/sales.mjs','./core/ledger.mjs','./core/sync.mjs',
   './manifest.webmanifest','./mark.svg','./icon-192.png','./icon-512.png'];

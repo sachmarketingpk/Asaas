@@ -113,12 +113,34 @@ function csvCell(value) {
 async function api(action,extra={},token=session?.token) {
   if (!navigator.onLine) throw new Error('You are offline');
   if (!API_URL) throw new Error('This web build needs an Apps Script deployment URL in config.mjs');
-  const response = await fetch(API_URL,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},
-    credentials:'omit',body:JSON.stringify({action,token,...extra}),signal:AbortSignal.timeout(['startEmail','publicChatCode','publicChatVerify'].includes(action) ? 50000 : 18000)});
-  if (!response.ok) throw new Error('Cloud request failed (' + response.status + ')');
-  const payload = await response.json();
-  if (!payload.ok) throw new Error(payload.error);
-  return payload.data;
+  const timeout = action==='sync' ? 40000 :
+    ['startEmail','publicChatCode','publicChatVerify'].includes(action) ? 50000 : 18000;
+  const controller = new AbortController();
+  const deadline = setTimeout(()=>controller.abort(),timeout);
+  try {
+    const response = await fetch(API_URL,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},
+      credentials:'omit',body:JSON.stringify({action,token,...extra}),signal:controller.signal});
+    if (!response.ok) throw new Error('Cloud request failed (' + response.status + ')');
+    let payload;
+    try { payload=await response.json(); }
+    catch (error) {
+      if (controller.signal.aborted) throw error;
+      throw new Error('Invalid cloud response. Check the Apps Script deployment.');
+    }
+    if (!payload || typeof payload.ok!=='boolean') throw new Error('Invalid cloud response. Check the Apps Script deployment.');
+    if (!payload.ok) throw new Error(payload.error);
+    return payload.data;
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error(action==='sync' ? 'Sync timed out. The app will retry.' : 'The cloud request timed out. Try again.');
+    }
+    if (action==='sync' && error instanceof TypeError) {
+      throw new Error('Connection to Apps Script failed. The app will retry.');
+    }
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+  }
 }
 
 const activeRows=new WeakMap();
@@ -249,7 +271,7 @@ async function saveCommand(partial) {
 }
 
 async function sync(force=false) {
-  if (!session || !workspace || !key || !navigator.onLine || syncRunning || writing ||
+  if (onlineError.includes('Sign in again') || !session || !workspace || !key || !navigator.onLine || syncRunning || writing ||
     (!force && Date.now() < nextRetry)) return;
   syncRunning = true;
   const counter = versionCounter;
@@ -340,20 +362,38 @@ function statusView() {
   if (!saved || !workspace) return;
   const pending = saved.queue.length;
   const offline = !navigator.onLine;
-  const status = offline ? 'Offline' : onlineError ? 'Sync error' : pending ? pending + ' pending' : syncRunning ? 'Syncing' : 'Synced';
+  const reconnect=onlineError.includes('Sign in again');
+  const status = offline ? 'Offline' : reconnect ? 'Reconnect required' : syncRunning ? 'Syncing' :
+    onlineError ? 'Sync error' : pending ? pending + ' pending' : 'Synced';
+  const diagnostics = one('[data-sync-diagnostics]');
+  if (diagnostics) {
+    const values = {Queued:String(pending),Rejected:String(saved.failures.length),
+      'Cloud revision':String(saved.base.revision),'Last sync result':onlineError||status};
+    for (const detail of diagnostics.querySelectorAll('dl > div')) {
+      const label=detail.querySelector('dt')?.textContent;
+      if (!Object.hasOwn(values,label)) continue;
+      const value=detail.querySelector('dd');
+      if (value.textContent!==values[label]) value.textContent=values[label];
+    }
+  }
+  const reconnectButton=one('[data-sync-reconnect]');
+  if (reconnectButton) reconnectButton.hidden=!reconnect;
   const pill = one('.sync-pill');
   if (pill) {
     pill.textContent=status;
-    pill.dataset.state = offline || pending ? 'pending' : onlineError ? 'error' : 'ok';
+    pill.dataset.state = !offline && onlineError ? 'error' : offline || pending ? 'pending' : 'ok';
     pill.title=onlineError || status;
   }
   const banner = one('#notice');
   if (banner) {
     const text = offline ? 'Working offline. ' + pending + ' change(s) waiting to sync.' :
       saved.leaseUntil < Date.now() ? 'Offline access needs a fresh license check. Reconnect before editing.' :
-      onlineError ? 'Sync needs attention. Open Health & backup for details.' :
+      onlineError ? onlineError+(pending ? ' '+pending+' change(s) still queued.' : '') :
       updateWorker ? 'A new version is available.' : '';
-    const value = text ? '<div class="notice">'+html(text)+(updateWorker ? ' <button data-go="update">Update</button>' : '')+'</div>' : '';
+    const nextAction=!offline && onlineError ?
+      (reconnect ? ' <button type="button" data-go="reconnect">Reconnect account</button>' :
+        ' <button type="button" data-go="health">View sync details</button>') : '';
+    const value = text ? '<div class="notice">'+html(text)+nextAction+(updateWorker ? ' <button data-go="update">Update</button>' : '')+'</div>' : '';
     if (banner.innerHTML !== value) banner.innerHTML=value;
   }
 }
@@ -1757,12 +1797,12 @@ function companyPage() {
 function healthPage() {
   const rejected=saved.failures;
   return heading('Health & backup','Review the local queue, cloud connection and backup controls.',button('Sync now','sync',true))+
-    '<div class="dashboard-grid"><section class="panel"><h2>Device and sync</h2>'+list([
+    '<div class="dashboard-grid"><section class="panel" data-sync-diagnostics><h2>Device and sync</h2>'+list([
       ['Queued',String(saved.queue.length)],['Rejected',String(rejected.length)],['Cloud revision',String(saved.base.revision)],
       ['Last sync result',onlineError||'Ready'],['Offline access until',displayDate(saved.leaseUntil)],
       ['Version','1.0'],['Local storage','Encrypted IndexedDB']])+
     '<div class="head-actions">'+button('Check device storage','storage')+button('Devices','devices')+button('Recover pending changes','recoverPending')+
-    (installPrompt?button('Install app','install'):'')+(onlineError.includes('Sign in again')?button('Reconnect account','reconnect'):'')+'</div></section>'+
+    (installPrompt?button('Install app','install'):'')+'<button type="button" class="secondary" data-go="reconnect" data-sync-reconnect hidden>Reconnect account</button></div></section>'+
     '<section class="panel"><h2>Drive backups</h2><p class="muted">Backups stay in the private workspace folder.</p><div class="head-actions">'+
     (actor.role==='Owner'?button('Create backup','backup')+button('Browse backups','backups'):'')+
     button('Sign out on this device','logout')+'</div></section></div>'+
@@ -2924,6 +2964,7 @@ async function action(raw) {
     return;
   }
   if (verb==='sync') {
+    if (onlineError.includes('Sign in again')) return action('reconnect');
     await sync(true);
     return statusView();
   }
@@ -3266,6 +3307,7 @@ async function useDeviceUnlock(button,automatic=false) {
 function enter({fresh=false}={}) {
   actor=saved.actor;
   session=saved.session;
+  onlineError='';nextRetry=0;retryDelay=1000;
   openedAt=Date.now();
   activityAt=Date.now();
   project();

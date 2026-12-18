@@ -1,3 +1,4 @@
+import {bindClientContacts,matchingClients,isPhoneMatch} from './client-contacts.mjs';
 import {API_URL,GOOGLE_CLIENT_ID} from './config.mjs';
 import {applyCommand,attendanceByShift,bookingBalance,campaignReport,closingBalances,leadSourceReport,matchingPlots,monthlyPayroll,modules,officeForecast,permitted,planAllows,scheduleBalances,stages} from './core/workspace.mjs';
 import {trialBalance} from './core/ledger.mjs';
@@ -63,8 +64,17 @@ let resumeRequested = false;
 let deviceUnlockEnabled = false;
 let unlockInProgress = false;
 
-const amount = cents => new Intl.NumberFormat('en-PK',{style:'currency',currency:workspace?.currency ?? 'PKR',
-  maximumFractionDigits:2,minimumFractionDigits:0}).format(Number(cents ?? 0)/100);
+let currencyFormatter;
+let formattedCurrency;
+function amount(cents) {
+  const currency = workspace?.currency ?? 'PKR';
+  if (currency !== formattedCurrency) {
+    currencyFormatter = new Intl.NumberFormat('en-PK',{style:'currency',currency,
+      maximumFractionDigits:2,minimumFractionDigits:0});
+    formattedCurrency = currency;
+  }
+  return currencyFormatter.format(Number(cents ?? 0)/100);
+}
 function cents(value) {
   const text = String(value ?? '0').trim() || '0';
   if (!/^\d+(\.\d{1,2})?$/.test(text)) throw new Error('Enter a valid amount with up to two decimal places');
@@ -229,6 +239,7 @@ async function saveCommand(partial) {
     await commit({...saved,queue:[...saved.queue,cmd]});
     workspace = next;
     statusView();
+    if (cmd.section === 'clients' && cmd.type === 'upsert') toast('Client saved on this device. Sync pending.');
   } finally { writing = false; }
   if (navigator.onLine) void sync();
   return cmd;
@@ -275,6 +286,7 @@ async function sync(force=false) {
     retryDelay = 1000;
     nextRetry = 0;
     onlineError = '';
+    if (!rejected.length && batch.some(cmd => cmd.type === 'upsert' && cmd.section === 'clients' && results.get(cmd.id)?.accepted === true)) toast('Client synced.');
     if (rejected.length) toast(rejected.length + ' change(s) rejected. Review Health & backup.');
     if (scopeChanged) {closeDialog(true);modal.replaceChildren();}
     if (!modal.open && (result.workspace || rejected.length || scopeChanged)) render({preserve:true});
@@ -1188,12 +1200,20 @@ function select(name,label,items,value='',blank='') {
 }
 function formPanel(name,detail,fields,save,options={}) {
   if (!showDialog(name,'<p class="muted">'+html(detail)+'</p><form class="dialog-form">'+
-    '<div class="form-grid">'+fields+'</div><p class="form-error" role="alert" hidden></p>'+
+    '<div class="form-grid">'+fields+'</div>'+(options.checkClients?'<div class="client-matches" role="status" hidden></div>':'')+'<p class="form-error" role="alert" hidden></p>'+
     '<div class="dialog-actions"><button type="button" class="secondary" data-go="dialogClose">Cancel</button>'+
     '<button class="primary" type="submit">'+html(options.label ?? 'Save')+'</button></div></form>')) return;
   const form=one('form',modal);
   if (options.className) form.classList.add(options.className);
-  form.addEventListener('input',()=>{dialogDirty=true;});
+  if (options.clientContacts) bindClientContacts(form);
+  let allowSharedEmail=false;
+  form.addEventListener('input',event=>{
+    if (event.target.matches('[data-contact-search]')) return;
+    dialogDirty=true;
+    allowSharedEmail=false;
+    const warning=one('.client-matches',form);
+    if (warning) warning.hidden=true;
+  });
   form.addEventListener('submit',async event=>{
     event.preventDefault();
     const submit=one('[type=submit]',form);
@@ -1201,7 +1221,31 @@ function formPanel(name,detail,fields,save,options={}) {
     submit.disabled=true;
     errorNode.hidden=true;
     try {
-      const result=await save(Object.fromEntries(new FormData(form)));
+      const data=Object.fromEntries(new FormData(form));
+      const matches=options.checkClients?.(data) ?? [];
+      const phoneInUse=matches.some(match=>isPhoneMatch(match,data));
+      const canSaveSeparate=Boolean(String(data.phone || '').replace(/\D/g,'').length>=7);
+      const confirmedSharedEmail=allowSharedEmail && canSaveSeparate && !phoneInUse;
+      allowSharedEmail=false;
+      if (matches.length && !confirmedSharedEmail) {
+        const warning=one('.client-matches',form);
+        warning.innerHTML='<p>'+(phoneInUse ? 'A client already uses this phone number.' :
+          canSaveSeparate ? 'A client already uses this email. If this is a different client, you can save a separate record.' :
+          'A client already uses this email. Enter a different phone number to save a separate client.')+'</p>'+
+          matches.map(match=>'<button type="button" class="secondary" data-go="'+html('details:clients:'+match.id)+'">'+
+            html('Open existing client · '+(match.values.name || 'Client'))+'</button>').join('')+
+          (!phoneInUse && canSaveSeparate ? '<button type="button" class="secondary" data-save-separate>Save separate client</button>' : '');
+        const separate=one('[data-save-separate]',warning);
+        if (separate) separate.onclick=()=>{
+          allowSharedEmail=true;
+          form.requestSubmit(submit);
+          allowSharedEmail=false;
+        };
+        warning.hidden=false;
+        submit.disabled=false;
+        return;
+      }
+      const result=await save(data);
       closeDialog(true);
       render();
       options.afterSave?.(result);
@@ -1310,11 +1354,19 @@ function recordForm(section,row,prefill={},afterSave) {
   const fields=section==='leads'?formSections.map(([label,glyph,names])=>
     '<fieldset class="lead-section"><legend>'+svg(glyph)+html(label)+'</legend><div class="lead-fields">'+
     names.map(name=>entries[Object.keys(modules.leads.fields).indexOf(name)]).join('')+'</div></fieldset>').join(''):entries.join('');
+  const clientContacts=section==='clients' && !row;
+  const contactTools=clientContacts ? '<div class="client-contact-tools wide">'+
+    '<button type="button" class="secondary" data-pick-contact hidden>Choose from Contacts</button>'+
+    '<button type="button" class="secondary" data-import-contact>Import contact (.vcf)</button>'+
+    '<input type="file" accept=".vcf,.vcard,text/vcard,text/x-vcard" data-contact-file hidden>'+
+    '<input type="search" aria-label="Search imported contacts" placeholder="Search by name, phone or email" data-contact-search hidden>'+
+    '<select aria-label="Choose an imported contact" data-contact-list hidden></select>'+
+    '<p class="muted" role="status" data-contact-status></p></div>' : '';
   formPanel((row?'Edit ':'Add ')+title(section).replace(/s$/,''),
     section==='leads'?'Capture contact details, property interest and the sales stage.':'',
     (['leads','followups'].includes(section)
       ?'<div><button type="button" class="secondary" data-go="dictateNotes">🎙 Roman Urdu voice</button><p class="muted" role="status" data-dictation-status></p></div>'
-      :'')+fields,async data=>{
+      :'')+contactTools+fields,async data=>{
     for (const name of ['cover','attachment']) if (Object.hasOwn(data,name)) {
       const proofImage=['dealFiles','verifiedMaps'].includes(section) && data[name]?.type?.startsWith('image/');
       const encoded=await readFile(data[name],name==='cover' || proofImage,proofImage?2000:1150);
@@ -1324,9 +1376,14 @@ function recordForm(section,row,prefill={},afterSave) {
     const patch=Object.fromEntries(Object.entries(data).filter(([key,value])=>!row||value!==values[key]));
     const recordId=row?.id ?? crypto.randomUUID();
     await command({type:'upsert',section,recordId,baseVersion:row?.version ?? 0,patch});
-    toast('Record saved');
+    if (section!=='clients') toast('Record saved');
     return recordId;
-  },{className:section==='leads'?'lead-form':'',afterSave});
+  },{className:section==='leads'?'lead-form':'',afterSave,clientContacts,
+    checkClients:section==='clients' ? details=>matchingClients(
+      active('clients').filter(client=>client.id!==row?.id),
+      {phone:details.phone!==row?.values.phone ? details.phone : '',
+        email:details.email!==row?.values.email ? details.email : ''}
+    ) : undefined});
 }
 
 function clientProfile(row,tab='overview') {
@@ -2398,12 +2455,86 @@ async function action(raw) {
     const {file,ext}=safeAttachment(row.values.attachment);
     return download(row.values.name.replace(/[^a-z0-9]+/gi,'-')+'.'+ext,file);
   }
-  if (verb==='convert') {
-    const row=active('leads').find(item=>item.id===first);
-    if (!row || row.values.stage!=='Won') throw new Error('Only won leads can be converted');
-    const clientId=crypto.randomUUID();
-    const patch=Object.fromEntries(Object.entries(row.values).filter(([field])=>Object.hasOwn(modules.clients.fields,field)));
-    await command({type:'upsert',section:'clients',recordId:clientId,baseVersion:0,patch});
+  if (['convert','convertExisting','convertSeparate'].includes(verb)) {
+    const contextVersion=versionCounter;
+    const currentLead=()=> {
+      if (contextVersion!==versionCounter) throw new Error('Workspace changed. Reopen the lead.');
+      const lead=active('leads').find(item=>item.id===first);
+      if (!lead || lead.values.stage!=='Won') throw new Error('Only active won leads can be converted');
+      return lead;
+    };
+    currentLead();
+    const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(first));
+    const row=currentLead();
+    const clientId='lead-client-'+Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('');
+    const linkedId=row.convertedClientId || clientId;
+    const linked=active('clients').find(client=>client.id===linkedId);
+    if (row.convertedClientId) {
+      if (linked) return bookingForm(linked.id);
+      const previousClient=workspace.collections.clients?.find(client=>client.id===linkedId);
+      if (!previousClient?.deletedAt) throw new Error('The linked client is unavailable.');
+      if (Date.now()-previousClient.deletedAt<=30*86400000) {
+        throw new Error('Restore the linked client from the recycle bin before booking.');
+      }
+      const choices=clientChoices();
+      if (!choices.length) throw new Error('Add an active client in CRM before replacing the expired link.');
+      return formPanel('Replace linked client','The original client’s restore period ended. Choose an active client for this lead.',
+        select('client','Client',choices,'','Choose client'),async ({client})=>{
+          const latest=currentLead();
+          if (latest.version!==row.version || latest.convertedClientId!==linkedId) {
+            throw new Error('The lead changed. Reopen it to check the client link.');
+          }
+          if (!active('clients').some(record=>record.id===client)) throw new Error('Choose an active client.');
+          await command({type:'convertWonLead',leadId:row.id,recordId:client,expectedLeadVersion:row.version,
+            useExisting:true,replaceClientId:linkedId});
+          currentLead();
+          return client;
+        },{label:'Replace and continue',afterSave:bookingForm});
+    }
+    const linkClient=(recordId,useExisting)=>command({
+      type:'convertWonLead',leadId:row.id,recordId,expectedLeadVersion:row.version,useExisting
+    });
+    if (linked) {
+      await linkClient(linked.id,true);
+      currentLead();
+      return bookingForm(linked.id);
+    }
+    const matchingPhones=()=>active('clients').filter(client=>isPhoneMatch(client,row.values));
+    const phoneMatches=matchingPhones();
+    const lookupName=value=>String(value || '').trim().replace(/\s+/g,' ').toLowerCase();
+    const leadName=lookupName(row.values.name);
+    const leadEmail=String(row.values.email || '').trim().toLowerCase();
+    const matches=phoneMatches.length ? phoneMatches :
+      active('clients').filter(({values})=>
+        (leadEmail && leadEmail===String(values.email || '').trim().toLowerCase()) ||
+        (leadName && leadName===lookupName(values.name)));
+    if (verb==='convertExisting') {
+      const client=matches.find(item=>item.id===second);
+      if (!client) throw new Error('Client match changed. Reopen the lead to choose again.');
+      await linkClient(client.id,true);
+      currentLead();
+      return bookingForm(client.id);
+    }
+    const chooseExisting=(clients,samePhone)=>showDialog('Choose a client',
+      '<p>'+(samePhone ? 'A client already uses this phone number. Choose their record to continue to the booking.' :
+        'These clients match the lead’s name or email. Check their details before choosing a record.')+'</p>'+
+      '<div class="dialog-actions">'+clients.map(client=>
+        button('Use '+[clientLabel(client.id),client.values.email].filter(Boolean).join(' · '),
+          'convertExisting:'+row.id+':'+client.id)).join('')+
+      (samePhone ? '' : button('Create separate client','convertSeparate:'+row.id))+
+      button('Cancel','dialogClose')+'</div>');
+    if (phoneMatches.length || (matches.length && verb!=='convertSeparate')) {
+      return chooseExisting(matches,Boolean(phoneMatches.length));
+    }
+    try {
+      await linkClient(clientId,false);
+    } catch (error) {
+      currentLead();
+      const latestMatches=matchingPhones();
+      if (latestMatches.length && error.message.startsWith('Duplicate client phone number')) return chooseExisting(latestMatches,true);
+      throw error;
+    }
+    currentLead();
     closeDialog(true);render();
     return bookingForm(clientId);
   }
@@ -3441,8 +3572,10 @@ setInterval(()=>{
   if (clock && !document.hidden) {
     const {date,time,prefix,name} = dashboardClock(new Date(now));
     clock.textContent = time;
-    one('[data-dashboard-date]').textContent = date;
-    one('[data-dashboard-greeting]').textContent = prefix+', ';
+    const dateNode = one('[data-dashboard-date]');
+    const greeting = one('[data-dashboard-greeting]');
+    if (dateNode.textContent !== date) dateNode.textContent = date;
+    if (greeting.textContent !== prefix+', ') greeting.textContent = prefix+', ';
     const nameButton = one('[data-dashboard-name]');
     const label = name||'Set your name';
     if (nameButton.textContent !== label) nameButton.textContent = label;

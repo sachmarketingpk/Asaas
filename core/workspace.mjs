@@ -637,6 +637,13 @@ function plotHoldAction(state, actor, cmd, now) {
 }
 
 function book(state,actor,cmd,now,discountApproved=false) {
+  if (cmd.sourceLeadId) {
+    const lead=active(state.collections.leads,cmd.sourceLeadId);
+    if (!lead || !permitted(actor,'leads','view') || !visible(actor,'leads',lead,state) ||
+        lead.values.stage!=='Won' || lead.convertedClientId!==cmd.client) {
+      throw new Error('The lead is no longer won and linked to this client. Reopen it before booking.');
+    }
+  }
   if (!permitted(actor,'booking','add')) throw new Error('Booking permission denied');
   const item = active(state.collections.inventory,cmd.item);
   const client = active(state.collections.clients,cmd.client);

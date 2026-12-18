@@ -1,3 +1,4 @@
+import {recordView,saveRecordView} from './catalog-view.mjs';
 const sessionKey='asaas-friends-session';
 
 export function openPublicChat(root,{api,exit,createAccount,officeSignup}) {
@@ -125,7 +126,22 @@ export function openPublicChat(root,{api,exit,createAccount,officeSignup}) {
       try {await call('publicChatLogout');}
       finally {clearSession();auth(false);}
     }));
-    const directory=node('aside');directory.append(searchForm,result,list);
+    const directory=node('aside');
+    const viewSwitch=node('div');
+    viewSwitch.className='record-view-switch';
+    viewSwitch.setAttribute('role','group');
+    viewSwitch.setAttribute('aria-label','Conversation view');
+    const setView=(view)=>{
+      directory.dataset.recordView=view;
+      for (const control of viewSwitch.children) control.setAttribute('aria-pressed',String(control.dataset.mode===view));
+    };
+    for (const [mode,label] of [['catalog','Catalog view'],['list','List view']]) {
+      const control=button(label,()=>{saveRecordView('friendsChat',mode);setView(mode);});
+      control.dataset.mode=mode;
+      viewSwitch.append(control);
+    }
+    setView(recordView('friendsChat'));
+    directory.append(searchForm,result,viewSwitch,list);
     const layout=node('div');layout.className='friends-chat-layout';layout.append(directory,conversation);
     frame('Friends Chat',node('p',profile.name+' · @'+profile.handle),logout,layout);
     function showThread(value) {

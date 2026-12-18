@@ -1,3 +1,4 @@
+import {applyRecordView,recordView,recordViewControls,saveRecordView} from './catalog-view.mjs';
 import {bindClientContacts,matchingClients,isPhoneMatch} from './client-contacts.mjs';
 import {API_URL,GOOGLE_CLIENT_ID} from './config.mjs';
 import {applyCommand,attendanceByShift,bookingBalance,campaignReport,closingBalances,leadSourceReport,matchingPlots,monthlyPayroll,modules,officeForecast,permitted,planAllows,scheduleBalances,stages} from './core/workspace.mjs';
@@ -52,7 +53,8 @@ let passwordMode=false, resetPasswordMode=false, staffCodeMode=false;
 let reportFrom='',reportTo='',dashboardFrom='',dashboardTo='';
 let pinTries = 0, nextPin = 0, firstResult, openedAt = 0, activityAt = Date.now(), updateWorker;
 let followupView='All';
-const catalogViews=new Set(['leads','clients']);
+const sessionRecordViews=new Map();
+const viewFor=section=>sessionRecordViews.get(section) ?? recordView(section);
 let versionCounter = 0, themePreview = null, historyReady = false, lockQueued = false;
 let scrollPositions = new Map();
 let dialogDirty = false;
@@ -562,16 +564,21 @@ function render({preserve=false}={}) {
   const nav=['Default','Bottom Tab Bar','Floating Dock','Left Sidebar','Icon Rail','Top Tabs','Hamburger Drawer','Command Palette'].includes(theme.nav) ? theme.nav : 'Default';
   const navClass = nav.toLowerCase().replaceAll(' ','-');
   staffChat?.detachPage(route === 'staffChat');
+  const view=viewFor(route);
   if (chatOnly() && route==='staffChat') {
     app.innerHTML='<main id="main" class="workarea"><header class="topbar"><strong>'+html(workspace.name)+
       ' · Office Chat</strong><div class="top-actions">'+button('My profile','myProfile')+
       button('Sign out','logout')+'</div></header><div id="notice"></div>'+
-      '<p class="muted">Your office Owner or Admin can review office conversations.</p><section id="staff-chat-page"></section></main>';
+      '<p class="muted">Your office Owner or Admin can review office conversations.</p>'+
+      recordViewControls(view,'recordView')+'<section id="staff-chat-page"></section></main>';
+    applyRecordView(one('#main'),view);
     if (staffChat) staffChat.mountPage(one('#staff-chat-page'));
     else void loadStaffChat();
     statusView();
     return;
   }
+  const contents=page();
+  const hasRecords=route==='staffChat' || Boolean(modules[route]?.fields) || contents.includes('data-record-layout');
   app.innerHTML='<div class="shell nav-'+navClass+'">'+sidebar(theme)+'<div class="workarea">'+
     '<header class="topbar"><div class="top-left"><button class="icon-btn menu-toggle" title="All sections" aria-label="All sections" data-go="allSections">'+svg('menu')+'</button>'+
     (workspace.settings.logoVisible!==false&&smallImage(workspace.settings.logo,'Company logo')?'<span class="header-logo">'+smallImage(workspace.settings.logo,'Company logo')+'</span>':'')+
@@ -582,7 +589,8 @@ function render({preserve=false}={}) {
     '<button class="avatar" title="My profile" aria-label="My profile" data-go="myProfile">'+profileAvatar()+'</button>'+installControl()+'</div></header>'+
     mobileDock()+'<main id="main" tabindex="-1"><div id="notice"></div>'+
     (route === 'dashboard' ? '' : '<div class="crumb"><button data-go="back">'+svg('back')+' Back</button><span>Dashboard <span class="muted">/</span> '+html(title(route))+'</span></div>')+
-    groupTabs()+page()+'</main></div></div>';
+    groupTabs()+(hasRecords?recordViewControls(view,'recordView'):'')+contents+'</main></div></div>';
+  applyRecordView(one('#main'),view);
   if (route==='staffChat') {
     if (staffChat) staffChat.mountPage(one('#staff-chat-page'));
     else void loadStaffChat();
@@ -606,8 +614,8 @@ function button(label,action,primary=false) {
 }
 
 function sections(rows,columns,renderer) {
-  if (!rows.length) return '<div class="empty"><div class="empty-icon">'+svg('work')+'</div><strong>No records to show</strong><p>New records will appear here.</p></div>';
-  return '<div class="table-wrap"><table><thead><tr>'+columns.map(label => '<th scope="col">'+html(label)+'</th>').join('')+
+  if (!rows.length) return '<div class="empty" data-record-layout><div class="empty-icon">'+svg('work')+'</div><strong>No records to show</strong><p>New records will appear here.</p></div>';
+  return '<div class="table-wrap" data-record-layout><table><thead><tr>'+columns.map(label => '<th scope="col">'+html(label)+'</th>').join('')+
     '</tr></thead><tbody>'+rows.map(renderer).join('')+'</tbody></table></div>';
 }
 const tr = (...cells) => '<tr>'+cells.map(cell=>'<td>'+cell+'</td>').join('')+'</tr>';
@@ -948,7 +956,6 @@ function listTools(section,rows) {
     '<input id="list-filter" aria-label="Filter records" placeholder="Filter records…" value="'+html(filter)+'"></label>'+
     '<select id="status-filter" aria-label="Status or category">'+selectOptions(tags,statusFilter,'All statuses')+'</select>'+
     '<select id="sort-filter" aria-label="Sort">'+selectOptions([['recent','Most recent'],['name','Name A–Z'],['price','Price low to high']],sort)+'</select>'+
-    (['leads','clients'].includes(section) && !pipeline?button(catalogViews.has(section)?'List view':'Catalog view','catalog:'+section):'')+
     (section === 'leads' ? button(pipeline?'Exit pipeline':'Pipeline','togglePipeline') : '')+
     (section === 'followups' ? button('Calendar','calendar') : '')+'<span class="muted">'+rows.length+' records</span></div>';
 }
@@ -1082,17 +1089,19 @@ function collection(section) {
   const details={leads:'Track inquiries and move leads through the sales pipeline.',clients:'Find client records, bookings, payments and documents.',
     inventory:'Manage properties, project locations, prices and availability.',dealers:'Track dealer assignments, sales and commission balances.',
     followups:'Manage upcoming and overdue outreach.',tasks:'Assign work and track completion.'};
+  const catalog=viewFor(section)==='catalog';
   const fields=Object.entries(modules[section].fields).filter(([key])=>!['cover','attachment','cnic','notes','body','description'].includes(key)).slice(0,6);
+  if (section==='inventory') fields.push(['status','Status']);
   const cell=(key,value)=>['status','stage'].includes(key)?tag(value):amountKeys.has(key) && value?html(amount(Math.round(Number(value)*100))):html(value || '—');
   return heading(title(section),details[section] ?? 'Manage '+title(section).toLowerCase()+' for this workspace.',exportsBar(section)+(permitted(actor,section,'add')?button('Import','import:'+section):'')+
     (section==='inventory'?button('Scan QR','scan')+button('Project map','plotMap'):'')+add)+
-    listTools(section,rows)+'<div id="list-body">'+(section==='inventory' ? inventoryCards(rows.slice(0,limit)) :
+    listTools(section,rows)+'<div id="list-body">'+(catalog && section==='inventory' ? inventoryCards(rows.slice(0,limit)) :
     section==='leads' && pipeline ? pipelineTable(rows) :
-    section==='followups' ? followupCards(rows.slice(0,limit)) :
-    catalogViews.has(section) ? peopleCards(section,rows.slice(0,limit)) :
+    catalog && section==='followups' ? followupCards(rows.slice(0,limit)) :
+    catalog && ['leads','clients','dealers','staff'].includes(section) ? peopleCards(section,rows.slice(0,limit)) :
     sections(rows.slice(0,limit),[...fields.map(([,label])=>label),...(['verifiedMaps','dealFiles'].includes(section)?['Review']:[]),''],row=>tr(...fields.map(([key])=>
       key==='name'?actionLink(row.values.name,'details:'+section+':'+row.id):
-      cell(key,recordFieldLabel(key,row.values[key]))),
+      key==='status' && section==='inventory'?tag(plotStatus(row)):cell(key,recordFieldLabel(key,row.values[key]))),
       ...(['verifiedMaps','dealFiles'].includes(section)?[tag(isReviewed(row)?'Verified':'Awaiting review')]:[]),
       actionLink('Open','details:'+section+':'+row.id)+
         (section==='followups'&&available('leads')?
@@ -1273,7 +1282,10 @@ function formPanel(name,detail,fields,save,options={}) {
 }
 function showDialog(name,body) {
   if (modal.open && !closeDialog()) return false;
-  modal.innerHTML='<div class="dialog-head"><h2>'+html(name)+'</h2><button class="icon-btn" title="Close" data-go="dialogClose">'+svg('close')+'</button></div>'+body;
+  const view=viewFor(route);
+  modal.innerHTML='<div class="dialog-head"><h2>'+html(name)+'</h2><button class="icon-btn" title="Close" data-go="dialogClose">'+svg('close')+'</button></div>'+
+    (body.includes('data-record-layout')?recordViewControls(viewFor('recordDialog'),'dialogRecordView'):'')+body;
+  applyRecordView(modal,body.includes('data-record-layout')?viewFor('recordDialog'):view);
   dialogDirty=false;
   modal.classList.remove('nav-sheet');
   modal.showModal();
@@ -3003,9 +3015,23 @@ async function action(raw) {
     if (['All','Today','Upcoming','Overdue'].includes(first)) followupView=first;
     return render({preserve:true});
   }
-  if (verb==='catalog'&&['leads','clients'].includes(first)) {
-    if (catalogViews.has(first)) catalogViews.delete(first); else catalogViews.add(first);
-    return render({preserve:true});
+  if ((verb==='recordView'||verb==='dialogRecordView') && ['catalog','list'].includes(first)) {
+    const dialog=verb==='dialogRecordView';
+    const section=dialog?'recordDialog':route;
+    sessionRecordViews.set(section,first);
+    saveRecordView(section,first);
+    if (!dialog && route!=='staffChat') {
+      if (route==='leads') pipeline=false;
+      render({preserve:true});
+      one('.record-view-switch [aria-pressed="true"]',app)?.focus({preventScroll:true});
+      return;
+    }
+    const scope=dialog?modal:one('#main');
+    applyRecordView(scope,first);
+    for (const control of scope.querySelectorAll('.record-view-switch button')) {
+      control.setAttribute('aria-pressed',String(control.dataset.go===verb+':'+first));
+    }
+    return;
   }
   if (verb==='allSections') {
     const sections=Object.entries(groups).map(([group,[label,pages]])=>{

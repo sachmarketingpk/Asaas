@@ -312,6 +312,17 @@ function textField(value, key) {
   return value;
 }
 
+function clientPhoneKey(value) {
+  return String(value ?? '').replace(/\D/g,'').replace(/^(?:0092|92)(?=\d{10}$)/,'0');
+}
+
+function checkClientPhone(rows,id,value) {
+  const phone=clientPhoneKey(value);
+  if (phone && rows.some(row=>row.id!==id && !row.deletedAt && clientPhoneKey(row.values.phone)===phone)) {
+    throw new Error('Duplicate client phone number. Open or update the existing client.');
+  }
+}
+
 function recordCommand(state, actor, cmd, now) {
   const definition = modules[cmd.section];
   if (!definition?.fields) throw new Error('Unknown section');
@@ -321,6 +332,10 @@ function recordCommand(state, actor, cmd, now) {
   const action = cmd.type === 'delete' ? 'delete' : cmd.type === 'restore' ? 'approve' : before ? 'edit' : 'add';
   if (!permitted(actor,cmd.section,action) || (before && !visible(actor,cmd.section,before,state))) {
     throw new Error('Record permission denied');
+  }
+  if (cmd.type==='upsert' && cmd.section==='clients' && cmd.createClientOnce===true && before) {
+    if (before.deletedAt) throw new Error('Restore the client linked to this lead before continuing.');
+    return;
   }
   if (cmd.type === 'delete' || cmd.type === 'restore') {
     if (cmd.section==='salesVisits' && cmd.type==='delete' &&
@@ -339,6 +354,7 @@ function recordCommand(state, actor, cmd, now) {
     if (state.bookings.some(booking => !booking.cancelledAt && (booking.item === before.id || booking.client === before.id))) {
       throw new Error('Record is linked to an active booking');
     }
+    if (cmd.section==='clients' && cmd.type==='restore') checkClientPhone(rows,before.id,before.values.phone);
     rows[index] = {...before, version:before.version + 1, updatedAt:now,
       deletedAt:cmd.type === 'delete' ? now : null, deviceId:cmd.deviceId};
     log(state,actor,now,cmd.type,cmd.section,before,rows[index]);
@@ -425,7 +441,7 @@ function recordCommand(state, actor, cmd, now) {
   if (patch.name !== undefined && !patch.name.trim()) throw new Error('Name is required');
 
   if (['leads','clients'].includes(cmd.section)) {
-    for (const key of ['phone','cnic']) {
+    for (const key of cmd.section==='clients' ? ['cnic'] : ['phone','cnic']) {
       const normalized = patch[key]?.replace(/\D/g,'');
       if (normalized && rows.some(row => row.id !== cmd.recordId && !row.deletedAt &&
         row.values[key]?.replace(/\D/g,'') === normalized)) throw new Error('Duplicate ' + key);
@@ -460,6 +476,9 @@ function recordCommand(state, actor, cmd, now) {
     fieldClocks:{},createdAt:now,updatedAt:0,createdBy:actor.id,deletedAt:null};
   const result = mergeFields(draft,{id:cmd.id,recordId:cmd.recordId,companyId:state.companyId,
     baseVersion:cmd.baseVersion,at:Math.min(cmd.at,now),deviceId:cmd.deviceId,patch},fields);
+  if (cmd.section==='clients' && clientPhoneKey(result.record.values.phone)!==clientPhoneKey(before?.values.phone)) {
+    checkClientPhone(rows,cmd.recordId,result.record.values.phone);
+  }
   if (cmd.section==='attendance') {
     const values=result.record.values;
     const shift=String(values.shift ?? '').trim().toLowerCase();
@@ -1032,6 +1051,39 @@ function convertEnquiry(state, actor, cmd, now) {
   log(state,actor,now,'convert','enquiries',null,enquiry);
 }
 
+function convertWonLead(state,actor,cmd,now) {
+  const lead=active(state.collections.leads,cmd.leadId);
+  if (!lead || !visible(actor,'leads',lead,state) || lead.values.stage!=='Won') {
+    throw new Error('Only active won leads can be converted');
+  }
+  if (!permitted(actor,'leads','view') || !permitted(actor,'clients','add')) {
+    throw new Error('Lead conversion permission denied');
+  }
+  const savedClient=active(state.collections.clients,cmd.recordId);
+  if (lead.convertedClientId) {
+    if (lead.convertedClientId===cmd.recordId && savedClient && visible(actor,'clients',savedClient,state)) return;
+    const previousClient=(state.collections.clients ?? []).find(client=>client.id===lead.convertedClientId);
+    const canReplace=cmd.useExisting===true && cmd.replaceClientId===lead.convertedClientId &&
+      previousClient?.deletedAt && now-previousClient.deletedAt>30*86400000;
+    if (!canReplace) throw new Error('This lead is already linked to a client. Sync and reopen the lead.');
+  }
+  if (lead.version!==cmd.expectedLeadVersion) throw new Error('Lead changed. Sync and reopen it.');
+  if (cmd.useExisting===true) {
+    if (!savedClient || !permitted(actor,'clients','view') || !visible(actor,'clients',savedClient,state)) {
+      throw new Error('Selected client is no longer available');
+    }
+  } else {
+    if (!/^lead-client-[a-f0-9]{64}$/.test(cmd.recordId)) throw new Error('Invalid lead client ID');
+    const patch=Object.fromEntries(Object.entries(lead.values).filter(([field])=>Object.hasOwn(modules.clients.fields,field)));
+    recordCommand(state,actor,{...cmd,type:'upsert',section:'clients',baseVersion:0,createClientOnce:true,patch},now);
+  }
+  const before={...lead};
+  lead.convertedClientId=cmd.recordId;
+  lead.updatedAt=now;
+  lead.version++;
+  log(state,actor,now,'linkClient','leads',before,lead);
+}
+
 export function applyCommand(previous,actor,cmd,now,track = true) {
   if (!actor || actor.disabled || actor.companyId !== previous.companyId ||
       cmd.companyId !== previous.companyId) throw new Error('Company access denied');
@@ -1047,7 +1099,7 @@ export function applyCommand(previous,actor,cmd,now,track = true) {
   const commandModules={book:'booking',holdPlot:'booking',releasePlot:'booking',receipt:'payments',cancel:'booking',transfer:'booking',lateFee:'booking',
     decide:'approvals',approveCommission:'commissions',payout:'commissions',voucher:'vouchers',
     close:'vouchers',account:'accounts',expense:'expenses',purchase:'purchases',receivePurchase:'purchases',
-    payPurchase:'purchases',payroll:'payroll',saveReport:'reportViews',stock:'stock'};
+    payPurchase:'purchases',payroll:'payroll',saveReport:'reportViews',stock:'stock',convertWonLead:'clients'};
   const section = ['upsert','delete','restore','reviewOfficeRecord'].includes(cmd.type) ? cmd.section : commandModules[cmd.type];
   if (!planAllows(previous.subscription.plan,section)) {
     throw new Error('Module is unavailable on this plan');
@@ -1058,6 +1110,7 @@ export function applyCommand(previous,actor,cmd,now,track = true) {
   else if (['requestVisit','rescheduleVisit','decideVisit'].includes(cmd.type)) visitRequestAction(state,actor,cmd,now);
   else if (cmd.type === 'addEnquiryMessage') addEnquiryMessage(state,actor,cmd,now);
   else if (cmd.type === 'convertEnquiry') convertEnquiry(state,actor,cmd,now);
+  else if (cmd.type === 'convertWonLead') convertWonLead(state,actor,cmd,now);
   else if (['holdPlot','releasePlot'].includes(cmd.type)) plotHoldAction(state,actor,cmd,now);
   else if (cmd.type === 'book') book(state,actor,cmd,now);
   else if (cmd.type === 'receipt') receipt(state,actor,cmd,now);

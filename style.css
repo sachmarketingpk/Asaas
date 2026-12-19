@@ -1146,3 +1146,22 @@ body{background:radial-gradient(ellipse at 88% 5%,var(--page-glow,transparent),t
   :root:not([data-motion=Off]) [data-record-view="catalog"] [data-record-layout] tbody>tr{transition:border-color .15s ease,box-shadow .15s ease}
   :root:not([data-motion=Off]) [data-record-view="catalog"] [data-record-layout] tbody>tr:focus-within{border-color:var(--brand)}
 }
+
+/* Market survey: compact, theme-aware and responsive */
+.survey-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:0 0 12px}
+.survey-metric{display:flex;flex-direction:column;gap:5px;margin:0}
+.survey-metric strong{font-size:1.65rem;font-variant-numeric:tabular-nums;color:var(--brand)}
+.survey-ranking{display:grid;gap:9px}
+.survey-rank-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(140px,1fr);align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--edge,var(--line))}
+.survey-rank-row:last-child{border-bottom:0}
+.survey-rank-row>div:first-child{display:grid;gap:4px;overflow-wrap:anywhere}
+.survey-score{display:flex;gap:8px;align-items:center;justify-content:flex-end;font-variant-numeric:tabular-nums}
+.survey-score progress{width:100%;min-width:56px;height:12px;accent-color:var(--brand)}
+.survey-score strong{white-space:nowrap}
+.survey-filters .form-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+.survey-form .form-grid{display:grid;grid-template-columns:1fr;gap:13px}
+.survey-form .lead-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.survey-fieldset{min-width:0}
+.survey-form .lead-fields .wide{grid-column:1/-1}
+@media(max-width:760px){.survey-metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.survey-filters .form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.survey-metric strong{font-size:1.35rem}}
+@media(max-width:480px){.survey-filters .form-grid,.survey-form .lead-fields{grid-template-columns:minmax(0,1fr)}.survey-rank-row{grid-template-columns:minmax(0,1fr)}.survey-score{justify-content:flex-start}}

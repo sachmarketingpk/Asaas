@@ -1,3 +1,4 @@
+import {surveySocieties,surveyCategories,surveySizes,surveyTerms,surveySources,surveyDealChecks,surveyLegal,surveyPossession,surveyDemand,surveyWeights,surveyFields,surveyScore,surveyNormalize,surveyFilter,surveyComparison,surveyRank,surveyBuyerMatches,surveySegmentKey,surveyInventoryMatches,surveyInventoryCategory,surveySizeKey} from './core/market-survey.mjs';
 import {applyRecordView,recordView,recordViewControls,saveRecordView} from './catalog-view.mjs';
 import {bindClientContacts,matchingClients,isPhoneMatch} from './client-contacts.mjs';
 import {API_URL,GOOGLE_CLIENT_ID} from './config.mjs';
@@ -31,7 +32,7 @@ const icon = {
 const svg = name => '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="'+(icon[name] ?? icon.work)+'"/></svg>';
 const groups = {
   dashboard:['Dashboard',[]],crm:['CRM',['enquiries','leads','clients','dealers','leadSources','campaigns','campaignSpend','campaignAnalytics','plotMatchAlerts']],
-  inventory:['Inventory',['inventory','verifiedMaps','documents']],sales:['Sales',['booking','payments','commissions','approvals','dealFiles','salesVisits','visitRequests']],
+  inventory:['Inventory',['inventory','marketSurvey','verifiedMaps','documents']],sales:['Sales',['booking','payments','commissions','approvals','dealFiles','salesVisits','visitRequests']],
   finance:['Finance',['finance','dailyClose','officePayments','expenses','homeExpenses','vouchers','accounts','budgets','reportViews','audit']],
   work:['Work',['followups','tasks','staff','staffChat','attendance','payroll','templates']],
   settings:['Settings',['design','company','members','alerts','billing','health','connections','tickets']]
@@ -1113,6 +1114,7 @@ function recordFieldLabel(key,value) {
     const booking=workspace.bookings.find(row=>row.id===value);
     return booking ? bookingChoice(booking) : '—';
   }
+  if (key==='dealer') return available('dealers')?info('dealers',value):'Linked dealer';
   if (key==='campaign' && available('campaigns')) return info('campaigns',value);
   if (key==='lead' && available('leads')) return info('leads',value);
   if (key==='client') return clientLabel(value);
@@ -1134,7 +1136,7 @@ function collection(section) {
   if (section==='inventory') fields.push(['status','Status']);
   const cell=(key,value)=>['status','stage'].includes(key)?tag(value):amountKeys.has(key) && value?html(amount(Math.round(Number(value)*100))):html(value || '—');
   return heading(title(section),details[section] ?? 'Manage '+title(section).toLowerCase()+' for this workspace.',exportsBar(section)+(permitted(actor,section,'add')?button('Import','import:'+section):'')+
-    (section==='inventory'?button('Scan QR','scan')+button('Project map','plotMap'):'')+add)+
+    (section==='inventory'?button('Scan QR','scan')+button('Project map','plotMap')+(available('marketSurvey')?button('Market Survey','marketSurvey'):''):'')+add)+
     listTools(section,rows)+'<div id="list-body">'+(catalog && section==='inventory' ? inventoryCards(rows.slice(0,limit)) :
     section==='leads' && pipeline ? pipelineTable(rows) :
     catalog && section==='followups' ? followupCards(rows.slice(0,limit)) :
@@ -1383,6 +1385,7 @@ const list = columns => '<dl class="details-grid">'+columns.map(([label,value])=
   '<dd>'+html(value || '—')+'</dd></div>').join('')+'</dl>';
 
 function recordForm(section,row,prefill={},afterSave) {
+  if (section==='marketSurvey') return marketSurveyForm(row,prefill);
   if (!permitted(actor,section,row?'edit':'add')) throw new Error('Record permission denied');
   const values=row?.values ?? prefill;
   const entries = Object.entries(modules[section].fields)
@@ -1495,6 +1498,19 @@ function recordDetail(section,id) {
   if (section==='clients') return clientProfile(row);
   const v=row.values;
   let extra = '';
+  if (section==='marketSurvey') {
+    const score=surveyScore(v);
+    const label=score===null?'Not fully scored':score+'/100';
+    extra+='<p>Assessment: '+html(label)+'</p>'+button('Rate history','surveyHistory:'+encodeURIComponent(JSON.stringify([v.project,v.block,v.category,v.size,v.terms])));
+    if(v.dealer&&available('dealers')&&active('dealers').some(d=>d.id===v.dealer)) extra+=button('Open dealer','details:dealers:'+v.dealer);
+    if(v.category==='Residential plot'&&v.terms==='Cash sale'&&available('inventory')) {
+      extra+=button('Matching available plots','surveyInventory:'+id);
+      if(permitted(actor,'inventory','add')) extra+=button('Add verified listing separately','surveyToInventory:'+id);
+    }
+  }
+  if(section==='leads'&&available('marketSurvey')&&v.budget) extra+=button('Compare survey rates','surveyForLead:'+id);
+  if(section==='inventory'&&available('marketSurvey')) extra+=button('Survey this location','surveyForInventory:'+id);
+
   if (['verifiedMaps','dealFiles'].includes(section)) {
     extra+='<p>'+tag(isReviewed(row)?'Office verified':'Awaiting review')+
       (isReviewed(row)?' '+html(displayDate(row.officeReview.at)):'')+'</p>';
@@ -1524,6 +1540,11 @@ function recordDetail(section,id) {
     }
   }
   if (section==='dealers') {
+    if(available('marketSurvey')) {
+      const surveyed=active('marketSurvey').filter(r=>r.values.dealer===id).sort((a,b)=>b.values.due.localeCompare(a.values.due));
+      extra+='<h3>Dealer market surveys</h3>'+sections(surveyed,['Society / block','Date','Asking range'],r=>tr(actionLink(r.values.project+' · '+r.values.block,'details:marketSurvey:'+r.id),html(r.values.due),html(surveyPriceRange(r.values.priceMin,r.values.priceMax))));
+      if(permitted(actor,'marketSurvey','add'))extra+=button('Add dealer survey','surveyForDealer:'+id);
+    }
     if (available('inventory')) {
       const linked=active('inventory').filter(item=>item.values.dealer===id);
       extra+='<h3>Dealer inventory</h3>'+sections(linked,['Plot','Project / location','Size','Status','Price'],item=>tr(
@@ -1578,7 +1599,7 @@ function recordDetail(section,id) {
   const convert=section==='leads'&&v.stage==='Won'&&permitted(actor,'clients','add')?button('Convert to client','convert:'+id):'';
   const schedule=section==='leads'&&available('followups')&&permitted(actor,'followups','add')?
     button('Schedule follow-up / visit','followupFor:'+id):'';
-  const edit=permitted(actor,section,'edit')?button('Edit','edit:'+section+':'+id,true):'';
+  const edit=permitted(actor,section,'edit')&&!(section==='marketSurvey'&&actor.role==='Sales Agent'&&row.createdBy!==actor.id)?button('Edit','edit:'+section+':'+id,true):'';
   const remove=permitted(actor,section,'delete')?button('Move to recycle bin','delete:'+section+':'+id):'';
   if (section==='followups') {
     const timing=followupTiming(row);
@@ -1846,7 +1867,117 @@ function platformPage() {
       actionLink('Manage','platformTenant:'+row.id)))+'</section>';
 }
 
+let surveyFilters={project:'',category:'',size:'',terms:'',from:'',to:''};
+let surveyDetailLimit=50;
+const surveyMoney=n=>n===null||n===undefined||n===''?'—':amount(Math.round(Number(n)*100));
+const surveyPriceRange=(min,max)=>min!==null&&min!==undefined&&min!==''&&max!==null&&max!==undefined&&max!==''?
+  (Number(min)<=Number(max)?surveyMoney(min)+' – '+surveyMoney(max):'From '+surveyMoney(min)+' / up to '+surveyMoney(max)+' (separate quotes)'):min!==null&&min!==undefined&&min!==''?'From '+surveyMoney(min):max!==null&&max!==undefined&&max!==''?'Up to '+surveyMoney(max):'—';
+const surveyRows=()=>surveyFilter(active('marketSurvey'),{...surveyFilters,query:route==='marketSurvey'?filter:''});
+function surveyFieldGroup(label,content){
+  return '<fieldset class="lead-section survey-fieldset wide"><legend>'+html(label)+'</legend><div class="lead-fields">'+content+'</div></fieldset>';
+}
+function marketSurveyForm(row,prefill={}) {
+  if(!permitted(actor,'marketSurvey',row?'edit':'add')||(row&&actor.role==='Sales Agent'&&row.createdBy!==actor.id)) throw new Error('Survey permission denied');
+  const values={due:today(),category:'Residential plot',size:'5 marla',terms:'Cash sale',surveySource:'Dealer interview',dealCheck:'Not recorded',demand:'Unknown',possession:'Unknown',legal:'Unknown',...(row?.values??prefill)};
+  const get=key=>values[key]??'';
+  const field=(key,attrs='',type='text')=>input(key,surveyFields[key],get(key),type,attrs);
+  const dropdown=(key,options)=>select(key,surveyFields[key],options,get(key),key==='category'?'Choose property type':'');
+  const societies=[...new Set([...surveySocieties,...active('marketSurvey').map(r=>r.values.project),...active('inventory').map(r=>r.values.project)].filter(Boolean))];
+  const sizes=[...new Set([...surveySizes,...active('marketSurvey').map(r=>r.values.size),...active('inventory').map(r=>r.values.size)].filter(Boolean))];
+  const datalist=(key,items)=>field(key,'required list="survey-'+key+'-choices" maxlength="120"')+
+    '<datalist id="survey-'+key+'-choices">'+items.map(item=>'<option value="'+html(item)+'"></option>').join('')+'</datalist>';
+  const dealerOptions=available('dealers')?choices('dealers'):[];
+  if(get('dealer')&&!dealerOptions.some(([id])=>id===get('dealer'))) dealerOptions.push([get('dealer'),'Previously linked dealer']);
+  return formPanel(row?'Edit market survey':'New market survey',
+    'Record one source, block, property type and price basis per survey. Leave unknown prices and scores blank.',
+    surveyFieldGroup('Location & date',datalist('project',societies)+field('block','required maxlength="120"')+dropdown('category',surveyCategories)+
+      datalist('size',sizes)+dropdown('terms',surveyTerms)+field('due','required max="'+today()+'"','date'))+
+    surveyFieldGroup('Source & market activity',dropdown('surveySource',surveySources)+
+      (dealerOptions.length?select('dealer',surveyFields.dealer,dealerOptions,get('dealer'),'No linked dealer'):'')+
+      field('sourceName','maxlength="160"')+field('phone','maxlength="40"','tel')+
+      field('reportedDeals','min="0" step="1"','number')+field('rate','min="0" max="100" step="0.01"','number')+
+      dropdown('demand',surveyDemand))+
+    surveyFieldGroup('Market rates (PKR)',field('priceMin','min="0.01" step="0.01"','number')+field('priceMax','min="0.01" step="0.01"','number')+
+      '<p class="muted wide">For installments use total payable price, not the monthly installment. For rent enter one month’s rent.</p>'+
+      dropdown('dealCheck',surveyDealChecks)+field('dealPrice','min="0.01" step="0.01"','number')+field('dealDate','max="'+today()+'"','date')+
+      textarea('dealEvidence',surveyFields.dealEvidence,get('dealEvidence')))+
+    surveyFieldGroup('Possession & legal checks',dropdown('possession',surveyPossession)+dropdown('legal',surveyLegal)+textarea('legalEvidence',surveyFields.legalEvidence,get('legalEvidence')))+
+    surveyFieldGroup('Society score (optional)', '<p class="muted wide">Fill all seven for a score out of 100. Use 0 only if you have assessed it. Scores are staff estimates, not official ratings.</p>'+
+      Object.entries(surveyWeights).map(([key,max])=>field(key,'min="0" max="'+max+'" step="1"','number')).join(''))+
+    surveyFieldGroup('Notes',textarea('notes',surveyFields.notes,get('notes'))),
+    async data=>{
+      data={...data,project:data.project.trim(),block:data.block.trim(),size:data.size.trim(),sourceName:data.sourceName.trim()};
+      data.name=[data.project,data.block,data.size,data.due].join(' · ').slice(0,160);
+      const patch=Object.fromEntries(Object.entries(data).filter(([key,val])=>!row||val!==row.values[key]));
+      const recordId=row?.id??crypto.randomUUID();
+      await command({type:'upsert',section:'marketSurvey',recordId,baseVersion:row?.version??0,patch});
+      toast('Survey saved locally. Check sync for server confirmation.');
+      return recordId;
+    },{label:'Save survey',className:'survey-form',afterSave:id=>recordDetail('marketSurvey',id)});
+}
+function marketSurveyPage(){
+  const all=active('marketSurvey');
+  const rows=surveyRows();const groups=surveyComparison(rows);const rank=surveyRank(rows);
+  const unique=key=>[...new Map(all.map(r=>r.values[key]).filter(Boolean).map(v=>[key==='size'?surveySizeKey(v):surveyNormalize(v),v])).values()].sort((a,b)=>a.localeCompare(b));
+  const demandGroups=new Map();
+  for(const {values:v} of rows){const key=JSON.stringify([v.category,surveySizeKey(v.size),v.terms]);if(!demandGroups.has(key))demandGroups.set(key,{category:v.category,size:v.size,terms:v.terms,High:0,Moderate:0,Low:0,Unknown:0});demandGroups.get(key)[v.demand]++;}
+  const demandRows=[...demandGroups.values()].sort((a,b)=>b.High-a.High||a.size.localeCompare(b.size));
+
+  const valid=!surveyFilters.from||!surveyFilters.to||surveyFilters.from<=surveyFilters.to;
+  const metrics=[['Survey records',rows.length],['Societies covered',rank.length],['Comparable segments',groups.length],
+    ['Evidence-checked deal records',rows.filter(row=>row.values.dealCheck==='Evidence checked').length]];
+  const metric=([label,value])=>'<div class="panel survey-metric"><span class="muted">'+html(label)+'</span><strong>'+html(value)+'</strong></div>';
+  const trend=r=>r.trend===null?'—':(r.trend>0?'+':'')+r.trend.toFixed(1)+'%';
+  const dealLabel=r=>r.checked?surveyMoney(r.checked.values.dealPrice)+' · '+r.checked.values.dealDate:'—';
+  const sourceLabel=v=>v.sourceName||(available('dealers')?info('dealers',v.dealer):'Linked dealer');
+  return heading('Market Survey','Track ground-market rates and compare societies using dated observations.',
+    exportsBar('marketSurvey')+(permitted(actor,'marketSurvey','add')?button('+ New survey','new:marketSurvey',true):''))+
+    '<section class="panel survey-filters"><div class="panel-head"><h2>Filter survey records</h2>'+button('Clear filters','surveyReset')+'</div><div class="form-grid">'+
+    select('surveyProject','Society',unique('project'),unique('project').find(v=>surveyNormalize(v)===surveyNormalize(surveyFilters.project))||surveyFilters.project,'All societies')+
+    select('surveyCategory','Property type',surveyCategories,surveyFilters.category,'All types')+
+    select('surveySize','Size',unique('size'),unique('size').find(v=>surveySizeKey(v)===surveySizeKey(surveyFilters.size))||surveyFilters.size,'All sizes')+
+    select('surveyTerms','Transaction type',surveyTerms,surveyFilters.terms,'All transactions')+
+    input('surveyFrom','From',surveyFilters.from,'date')+input('surveyTo','Through',surveyFilters.to,'date')+
+    '<label class="wide">Search block, source or notes<input id="list-filter" type="search" value="'+html(filter)+'" placeholder="Search surveys…"></label></div></section>'+
+    (!valid?'<p class="notice" role="alert">Choose an end date on or after the start date.</p>':
+    '<div class="survey-metrics">'+metrics.map(metric).join('')+'</div>'+
+    '<section class="panel"><div class="panel-head"><div><h2>Society comparison</h2><p>Average of complete staff scores on each society’s latest survey date in these filters. Unscored societies are not ranked.</p></div></div>'+
+    (rank.length?'<div class="survey-ranking">'+rank.map(r=>'<div class="survey-rank-row"><div><strong>'+html(r.project)+'</strong><span class="muted">'+html(r.latest)+' · '+html(r.count)+'/'+html(r.observations)+' scored</span></div><div class="survey-score">'+
+      (r.score!==null?'<progress max="100" value="'+r.score+'"></progress><strong>'+r.score.toFixed(1)+'/100</strong>':'<span class="muted">Not scored</span>')+'</div></div>').join('')+'</div>':
+      '<p class="muted">Add a survey with seven scores to compare societies.</p>')+'</section>'+
+    '<section class="panel"><h2>Demand by property size</h2><p>Counts of individual survey responses, not unique market transactions.</p>'+
+    sections(demandRows,['Type / size / basis','High','Moderate','Low','Unknown'],r=>tr(html([r.category,r.size,r.terms].join(' · ')),html(r.High),html(r.Moderate),html(r.Low),html(r.Unknown)))+'</section>'+
+    '<section class="panel"><h2>Block-wise rates & history</h2><p>Asking range uses the latest survey date for the same society, block, type, size and transaction. Change compares the mean of complete asking-range midpoints on the two latest observed dates. Evidence-checked deal prices are separate.</p>'+
+    sections(groups,['Society / block','Type / size / basis','Latest asking range','Observation date / count','Asking change','Latest checked deal',''],r=>tr(
+      html(r.values.project+' · '+r.values.block),html([r.values.category,r.values.size,r.values.terms].join(' · ')),
+      html(surveyPriceRange(r.min,r.max)),html(r.latest+' · '+r.count+' record(s)'),html(trend(r)+(r.previous?' vs '+r.previous:'')),html(dealLabel(r)),
+      actionLink('History','surveyHistory:'+encodeURIComponent(JSON.stringify([r.values.project,r.values.block,r.values.category,r.values.size,r.values.terms])))))+'</section>'+
+    '<section class="panel"><h2>Survey log</h2><p>Reported deal counts and prices are source reports, not audited market totals or company bookings.</p>'+
+    sections(rows.slice(0,surveyDetailLimit),['Society / block','Date','Type / size','Asking range','Last deal','Source','Score',''],r=>tr(
+      actionLink(r.values.project+' · '+r.values.block,'details:marketSurvey:'+r.id),html(r.values.due),html([r.values.category,r.values.size,r.values.terms].join(' · ')),
+      html(surveyPriceRange(r.values.priceMin,r.values.priceMax)),html(r.values.dealCheck==='Not recorded'?'—':surveyMoney(r.values.dealPrice)+' · '+r.values.dealCheck),
+      html(sourceLabel(r.values)),html(surveyScore(r.values)===null?'—':surveyScore(r.values)+'/100'),actionLink('Open','details:marketSurvey:'+r.id)))+
+    (rows.length>surveyDetailLimit?button('Show more','surveyMore'):'')+'</section>');
+}
+function showSurveyHistory(key) {
+  if(!available('marketSurvey')) throw new Error('Survey permission denied');
+  const parts=JSON.parse(decodeURIComponent(key));
+  if(!Array.isArray(parts)||parts.length!==5) throw new Error('Invalid survey history');
+  const [project,block,category,size,terms]=parts;
+  const normalized=surveySegmentKey({project,block,category,size,terms});
+  const rows=surveyFilter(active('marketSurvey')).filter(({values:v})=>surveySegmentKey(v)===normalized);
+  const dateGroups=new Map();
+  for(const {values:v} of rows){if(v.priceMin&&v.priceMax){if(!dateGroups.has(v.due))dateGroups.set(v.due,[]);dateGroups.get(v.due).push((Number(v.priceMin)+Number(v.priceMax))/2);}}
+  const points=[...dateGroups.entries()].sort(([a],[b])=>a.localeCompare(b)).map(([day,prices])=>({day,value:prices.reduce((a,b)=>a+b,0)/prices.length}));
+  const peak=points.reduce((max,p)=>Math.max(max,p.value),0);
+  const graph=points.length?'<div class="panel"><h3>Asking range midpoint history</h3><p class="muted">Mean midpoint of complete ranges for each date · PKR · zero-based scale</p>'+points.map(p=>'<div class="survey-rank-row"><div><strong>'+html(p.day)+'</strong></div><div class="survey-score"><progress max="'+peak+'" value="'+p.value+'"></progress><strong>'+html(surveyMoney(p.value))+'</strong></div></div>').join('')+'</div>':'<p class="muted">No complete asking price ranges yet.</p>';
+  return showDialog('Rate history',graph+sections(rows,['Date','Asking range','Last deal','Source',''],r=>tr(html(r.values.due),html(surveyPriceRange(r.values.priceMin,r.values.priceMax)),
+    html(r.values.dealCheck==='Not recorded'?'—':surveyMoney(r.values.dealPrice)+' · '+r.values.dealCheck),html(r.values.sourceName||'Linked dealer'),
+    actionLink('Open survey','details:marketSurvey:'+r.id))));
+}
+
 function page() {
+  if (route==='marketSurvey') return marketSurveyPage();
   if (route==='officePayments') return officeForecastPage();
   if (modules[route]?.fields) return collection(route);
   switch (route) {
@@ -1889,6 +2020,10 @@ function page() {
 }
 
 function exportRows(section) {
+  if (section==='marketSurvey') {
+    const fields=Object.entries(surveyFields);
+    return [[...fields.map(([,label])=>label),'Assessment score / 100'],...surveyRows().map(row=>[...fields.map(([key])=>key==='dealer'?(row.values.dealer?(available('dealers')?info('dealers',row.values.dealer):'Linked dealer'):''):row.values[key]??''),surveyScore(row.values)??''])];
+  }
   if (modules[section]?.fields) {
     const fields=Object.entries(modules[section].fields).filter(([key])=>!['cover','attachment'].includes(key));
     return [fields.map(([,name])=>name),...filteredRows(section).map(row=>fields.map(([key])=>row.values[key]??''))];
@@ -1924,6 +2059,10 @@ async function pdf(name,rows,options={}) {
 async function exportList(section,format) {
   if (!canExport(section)) throw new Error('Export permission denied');
   const rows=exportRows(section);
+  if (section==='marketSurvey' && format==='pdf') return pdf('Market Survey Summary',[
+    ['Society / block','Date','Property / basis','Asking PKR','Last deal PKR / status','Score'],
+    ...surveyRows().map(({values:v})=>[[v.project,v.block].join(' / '),v.due,[v.category,v.size,v.terms].join(' / '),surveyPriceRange(v.priceMin,v.priceMax),v.dealCheck==='Not recorded'?'—':surveyMoney(v.dealPrice)+' / '+v.dealCheck,surveyScore(v)===null?'—':surveyScore(v)+'/100'])
+  ]);
   if (format==='pdf') return pdf(title(section),rows,section==='inventory'?{pictures:filteredRows(section).map(row=>row.values.cover)}:{});
   if (format==='xlsx') {
     const {writeWorkbook}=await import('./spreadsheets-vendor.mjs');
@@ -1969,16 +2108,16 @@ async function detailExport(action,id) {
 
 function searchDialog() {
   showDialog('Search workspace','<label class="inline-search">'+svg('search')+
-    '<input id="global-query" placeholder="Search clients, inventory, dealers and receipts…"></label>'+
+    '<input id="global-query" placeholder="Search clients, inventory, surveys, dealers and receipts…"></label>'+
     '<div id="search-results" class="search-results"></div>');
   const query=one('#global-query');
   const update=()=>{
     const q=query.value.trim().toLowerCase();
     const matches=Object.values(groups).flatMap(([,pages])=>pages).filter(available).filter(id=>!q||title(id).toLowerCase().includes(q))
       .map(id=>[title(id),id]);
-    if (q) for (const section of ['leads','clients','inventory','dealers','staff'].filter(available)) {
+    if (q) for (const section of ['leads','clients','inventory','marketSurvey','dealers','staff'].filter(available)) {
       for (const row of active(section).filter(row=>Object.entries(row.values).some(([key,value])=>
-        ['name','phone','email','location','category','plotNo','society','block'].includes(key)&&String(value??'').toLowerCase().includes(q))).slice(0,8)) {
+        ['name','phone','email','location','category','plotNo','society','project','block','sourceName'].includes(key)&&String(value??'').toLowerCase().includes(q))).slice(0,8)) {
         matches.push([row.values.name+' · '+title(section),'details:'+section+':'+row.id]);
       }
     }
@@ -2005,7 +2144,7 @@ function roleAccessPreview(role,disabled=false) {
   if(disabled) return '<p class="muted">This user cannot open the workspace while access is disabled.</p>';
   const subject={role};
   const recordScope={
-    'Sales Agent':'Inventory is view-only. Leads, clients and related records are limited to the agent’s own or assigned records.',
+    'Sales Agent':'Inventory is view-only. Agents can view office market surveys and edit only their own survey entries. Leads, clients and related records are limited to the agent’s own or assigned records.',
     Client:'Bookings and receipts are limited to the linked client.',
     Dealer:'Property, client, booking and commission records are limited to the linked dealer.'
   };
@@ -2314,6 +2453,39 @@ function recoverPendingChanges() {
 async function action(raw) {
   if (raw === 'staffChat') return navigation('staffChat');
   const [verb,first,second,third,fourth,fifth]=raw.split(':');
+  if (verb==='surveyReset'&&route==='marketSurvey') {surveyFilters={project:'',category:'',size:'',terms:'',from:'',to:''};filter='';surveyDetailLimit=50;return render({preserve:true});}
+  if (verb==='surveyMore'&&route==='marketSurvey') {surveyDetailLimit+=50;return render({preserve:true});}
+  if (verb==='surveyHistory') return showSurveyHistory(first);
+  if (['surveyInventory','surveyToInventory'].includes(verb)) {
+    if(!available('marketSurvey')||!available('inventory')) throw new Error('Survey or inventory permission denied');
+    const row=active('marketSurvey').find(r=>r.id===first);
+    if(!row||row.values.category!=='Residential plot'||row.values.terms!=='Cash sale') throw new Error('Residential cash plot survey unavailable');
+    const v=row.values;
+    if (verb==='surveyToInventory') return recordForm('inventory',undefined,{project:v.project,location:v.block,size:v.size,category:'Residential plot',status:'Available',...(available('dealers')&&active('dealers').some(r=>r.id===v.dealer)?{dealer:v.dealer}:{})});
+    return showDialog('Available inventory matching survey',inventoryCards(surveyInventoryMatches(active('inventory'),v)));
+  }
+  if (verb==='surveyForLead') {
+    if(!available('marketSurvey')||!available('leads')) throw new Error('Survey or lead permission denied');
+    const lead=active('leads').find(r=>r.id===first);if(!lead) throw new Error('Lead unavailable');
+    const v=lead.values;const rows=surveyBuyerMatches(active('marketSurvey'),{budget:v.budget,size:v.desiredSize,society:v.desiredSociety,block:v.desiredBlock});
+    return showDialog('Market estimates for '+v.name,'<p class="muted">Latest observed cash asking lower bound is within the saved budget. A survey is not a live offer; confirm price, status and availability.</p>'+
+      sections(rows,['Society / block','Size','Asking range','Survey date',''],r=>tr(html(r.values.project+' · '+r.values.block),html(r.values.size),html(surveyPriceRange(r.min,r.max)),html(r.latest),actionLink('History','surveyHistory:'+encodeURIComponent(JSON.stringify([r.values.project,r.values.block,r.values.category,r.values.size,r.values.terms])))))+
+      (available('inventory')?button('Find matching live inventory','savedPlotMatches:'+lead.id,true):''));
+  }
+  if(verb==='surveyForDealer') {
+    if(!available('marketSurvey')||!available('dealers')||!permitted(actor,'marketSurvey','add')) throw new Error('Survey or dealer permission denied');
+    const dealer=active('dealers').find(r=>r.id===first);
+    if(!dealer) throw new Error('Dealer unavailable');
+    const v=dealer.values;
+    return marketSurveyForm(undefined,{dealer:dealer.id,sourceName:v.name||'',phone:v.phone||'',rate:v.rate||'',surveySource:'Dealer interview'});
+  }
+  if(verb==='surveyForInventory') {
+    if(!available('marketSurvey')||!available('inventory')) throw new Error('Survey or inventory permission denied');
+    const row=active('inventory').find(r=>r.id===first);if(!row) throw new Error('Inventory unavailable');
+    if(!permitted(actor,'marketSurvey','add')) {if(modal.open&&!closeDialog())return;navigation('marketSurvey');return;}
+    return marketSurveyForm(undefined,{project:row.values.project,block:row.values.location,size:row.values.size,category:surveyInventoryCategory(row.values.category),...(available('dealers')&&active('dealers').some(r=>r.id===row.values.dealer)?{dealer:row.values.dealer}:{})});
+  }
+
   if (verb==='rescheduleVisit') {
     const row=(workspace.visitRequests || []).find(item=>item.id===first && ['Pending','Confirmed'].includes(item.status));
     if (actor.role!=='Client' || !row) throw new Error('Visit unavailable');
@@ -2494,7 +2666,7 @@ async function action(raw) {
     return;
   }
   if (verb==='new') return recordForm(first,undefined,first==='attendance'?{due:attendanceDate || today()}:first==='homeExpenses'?{due:today()}:{});
-  if (verb==='edit') return recordForm(first,active(first).find(row=>row.id===second));
+  if (verb==='edit') { const row=active(first).find(row=>row.id===second);if(!row) throw new Error('Record unavailable');return recordForm(first,row);}
   if (verb==='details') return recordDetail(first,second);
   if (verb==='pdf'||verb==='csv'||verb==='xlsx') return exportList(first,verb);
   if (verb==='printReceipt') {
@@ -3305,6 +3477,7 @@ async function useDeviceUnlock(button,automatic=false) {
 }
 
 function enter({fresh=false}={}) {
+  surveyFilters={project:'',category:'',size:'',terms:'',from:'',to:''};surveyDetailLimit=50;
   actor=saved.actor;
   session=saved.session;
   onlineError='';nextRetry=0;retryDelay=1000;
@@ -3551,6 +3724,11 @@ document.addEventListener('input',event=>{
   }
 });
 document.addEventListener('change',event=>{
+  const surveyFilterKeys={surveyProject:'project',surveyCategory:'category',surveySize:'size',surveyTerms:'terms',surveyFrom:'from',surveyTo:'to'};
+  if(route==='marketSurvey'&&Object.hasOwn(surveyFilterKeys,event.target.name)&&!modal.contains(event.target)){
+    surveyFilters[surveyFilterKeys[event.target.name]]=event.target.value;surveyDetailLimit=50;return render({preserve:true});
+  }
+
   if (event.target.name==='payrollMonth') {payrollMonth=event.target.value;return render({preserve:true});}
   if (event.target.name==='sourceFrom') {sourceFrom=event.target.value;return render({preserve:true});}
   if (event.target.name==='sourceTo') {sourceTo=event.target.value;return render({preserve:true});}

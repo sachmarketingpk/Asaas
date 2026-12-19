@@ -1,9 +1,11 @@
+import {surveyFields,validateMarketSurvey} from './market-survey.mjs';
 import {postVoucher, requireMinorUnits, addMinorUnits} from './ledger.mjs';
 import {createSchedule, evaluateCommissions, scaledRate} from './sales.mjs';
 import {mergeFields} from './sync.mjs';
 
 export const stages = ['New', 'Contacted', 'Follow-up', 'Negotiation', 'Won', 'Lost'];
 export const modules = {
+  marketSurvey:{name:'Market Survey',fields:surveyFields},
   officePayments:{name:'Office Payment Forecast',fields:{name:'Payment',due:'Due date',amount:'Expected amount',status:'Status',notes:'Payee / reference'}},
   dealFiles:{name:'Signed Deal Documents',fields:{name:'Document title',booking:'Booking',category:'Checklist item',attachment:'Signed copy / evidence',notes:'Notes'}},
   verifiedMaps:{name:'Verified Plot Maps',fields:{name:'Map title',project:'Society / project',attachment:'Map file',notes:'Source and revision'}},
@@ -143,6 +145,12 @@ const defaults = [
 export function permitted(actor, section, action) {
   if (!actor || actor.disabled) return false;
   if (['Chat Only','Chat Client'].includes(actor.role)) return false;
+  if (section==='marketSurvey') {
+    if (['Owner','Admin'].includes(actor.role)) return ['view','add','edit','delete','approve','export'].includes(action);
+    if (actor.role==='Manager') return ['view','add','edit','export'].includes(action);
+    if (actor.role==='Sales Agent') return ['view','add','edit'].includes(action);
+    return ['Accountant','Viewer'].includes(actor.role) && action==='view';
+  }
   if (section==='officePayments') return ['Owner','Admin'].includes(actor.role) || (actor.role==='Accountant' && action==='view');
   if (section==='dealFiles') return !['Client','Dealer'].includes(actor.role) &&
     (['Owner','Admin'].includes(actor.role) || (['Manager','Accountant','Sales Agent'].includes(actor.role) && action==='view'));
@@ -333,6 +341,8 @@ function recordCommand(state, actor, cmd, now) {
   if (!permitted(actor,cmd.section,action) || (before && !visible(actor,cmd.section,before,state))) {
     throw new Error('Record permission denied');
   }
+  if (cmd.section==='marketSurvey' && before && actor.role==='Sales Agent' && before.createdBy!==actor.id) throw new Error('You can edit only your own surveys');
+  if (cmd.section==='marketSurvey' && cmd.type==='upsert' && before && (before.deletedAt || before.version!==cmd.baseVersion)) throw new Error('Survey has changed. Reopen the latest record before editing.');
   if (cmd.type==='upsert' && cmd.section==='clients' && cmd.createClientOnce===true && before) {
     if (before.deletedAt) throw new Error('Restore the client linked to this lead before continuing.');
     return;
@@ -375,6 +385,12 @@ function recordCommand(state, actor, cmd, now) {
     }
     if (key==='rate'&&value&&(!/^\d+(\.\d{1,2})?$/.test(value)||Number(value)>100)) throw new Error('Invalid commission rate');
 
+  }
+  if (cmd.section==='marketSurvey') {
+    const values={...before?.values,...patch};
+    validateMarketSurvey(values,now);
+    if (values.dealer && values.dealer!==before?.values.dealer && !active(state.collections.dealers,values.dealer)) throw new Error('Select an existing dealer');
+    if (patch.dealer && patch.dealer!==before?.values.dealer && !permitted(actor,'dealers','view')) throw new Error('Dealer permission denied');
   }
   if (['campaignSpend','salesVisits','leads'].includes(cmd.section)) {
     const values = {...before?.values,...patch};
@@ -476,6 +492,7 @@ function recordCommand(state, actor, cmd, now) {
     fieldClocks:{},createdAt:now,updatedAt:0,createdBy:actor.id,deletedAt:null};
   const result = mergeFields(draft,{id:cmd.id,recordId:cmd.recordId,companyId:state.companyId,
     baseVersion:cmd.baseVersion,at:Math.min(cmd.at,now),deviceId:cmd.deviceId,patch},fields);
+  if (cmd.section==='marketSurvey') validateMarketSurvey(result.record.values,now);
   if (cmd.section==='clients' && clientPhoneKey(result.record.values.phone)!==clientPhoneKey(before?.values.phone)) {
     checkClientPhone(rows,cmd.recordId,result.record.values.phone);
   }

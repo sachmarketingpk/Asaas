@@ -1165,3 +1165,56 @@ body{background:radial-gradient(ellipse at 88% 5%,var(--page-glow,transparent),t
 .survey-form .lead-fields .wide{grid-column:1/-1}
 @media(max-width:760px){.survey-metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.survey-filters .form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.survey-metric strong{font-size:1.35rem}}
 @media(max-width:480px){.survey-filters .form-grid,.survey-form .lead-fields{grid-template-columns:minmax(0,1fr)}.survey-rank-row{grid-template-columns:minmax(0,1fr)}.survey-score{justify-content:flex-start}}
+
+@media (max-width: 760px) {
+  .topbar {
+    height: auto;
+    min-height: 55px;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 4px 8px;
+    padding-block: 5px;
+    padding-inline: max(9px, env(safe-area-inset-left)) max(9px, env(safe-area-inset-right));
+  }
+
+  .topbar .top-left,
+  .topbar .top-actions {
+    flex: 0 1 auto;
+    max-width: 100%;
+  }
+
+  .topbar .top-actions {
+    margin-inline-start: auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 2px;
+  }
+
+  .topbar :is(.icon-btn, .avatar, .search-launch, .install-corner) {
+    flex: none;
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+    padding: 0;
+  }
+
+  .topbar .avatar {
+    overflow: hidden;
+  }
+
+  .topbar .search-launch {
+    justify-content: center;
+  }
+
+  .topbar :is(.search-launch, .install-corner) span {
+    display: none;
+  }
+
+  .topbar .sync-pill {
+    min-height: 44px;
+    max-width: 100%;
+    white-space: normal;
+  }
+
+}

@@ -1,5 +1,5 @@
-const CACHE = 'crm-shell-v110-market-survey-qa';
-const SHELL = ['./','./index.html','./style.css','./config.mjs','./app.mjs','./public-chat.mjs','./vault.mjs','./client-contacts.mjs','./catalog-view.mjs','./staff-chat.mjs','./staff-call.mjs','./movable-bubble.mjs',
+const CACHE = 'crm-shell-v120-spreadsheet-sync-results';
+const SHELL = ['./','./index.html','./style.css','./config.mjs','./app.mjs','./public-chat.mjs','./vault.mjs','./office-voice.mjs','./client-contacts.mjs','./catalog-view.mjs','./staff-chat.mjs','./staff-call.mjs','./movable-bubble.mjs',
   './pdf.mjs','./documents-vendor.mjs','./spreadsheets-vendor.mjs','./scan-vendor.mjs','./core/workspace.mjs','./core/market-survey.mjs','./core/sales.mjs','./core/ledger.mjs','./core/sync.mjs',
   './manifest.webmanifest','./mark.svg','./icon-192.png','./icon-512.png'];
 const configURL = new URL('./config.mjs',self.registration.scope).href;
@@ -74,8 +74,14 @@ self.addEventListener('notificationclick',event=>{
     const windows=await self.clients.matchAll({type:'window',includeUncontrolled:true});
     const existing=windows.find(client=>new URL(client.url).origin===target.origin&&new URL(client.url).pathname===target.pathname);
     if (existing) {
-      const navigated=await existing.navigate(target.href);
-      if (navigated) await navigated.focus();
-    } else await self.clients.openWindow(target.href);
+      try {
+        const navigated=await existing.navigate(target.href);
+        if (navigated) {
+          await navigated.focus();
+          return;
+        }
+      } catch { /* This tab closed or could not open the notification. */ }
+    }
+    await self.clients.openWindow(target.href);
   })());
 });

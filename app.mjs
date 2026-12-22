@@ -1,4 +1,5 @@
-import {surveySocieties,surveyCategories,surveySizes,surveyTerms,surveySources,surveyDealChecks,surveyLegal,surveyPossession,surveyDemand,surveyWeights,surveyFields,surveyScore,surveyNormalize,surveyFilter,surveyComparison,surveyRank,surveyBuyerMatches,surveySegmentKey,surveyInventoryMatches,surveyInventoryCategory,surveySizeKey} from './core/market-survey.mjs';
+import {briefingRows,speakOffice,voiceCommand} from './office-voice.mjs';
+import {surveySocieties,surveyCategories,surveySizes,surveyTerms,surveySources,surveyDealChecks,surveyLegal,surveyPossession,surveyDemand,surveyWeights,surveyFields,surveyScore,surveyNormalize,surveyFilter,surveyComparison,surveyRank,surveyBuyerMatches} from './core/market-survey.mjs';
 import {applyRecordView,recordView,recordViewControls,saveRecordView} from './catalog-view.mjs';
 import {bindClientContacts,matchingClients,isPhoneMatch} from './client-contacts.mjs';
 import {API_URL,GOOGLE_CLIENT_ID} from './config.mjs';
@@ -65,7 +66,7 @@ let superRows = null;
 let workspaceChoices = [];
 let resumeRequested = false;
 let deviceUnlockEnabled = false;
-let unlockInProgress = false;
+let deviceUnlockAttempt;
 
 let currencyFormatter;
 let formattedCurrency;
@@ -271,6 +272,28 @@ async function saveCommand(partial) {
   return cmd;
 }
 
+function updateSpreadsheetImports(imports,batch,results) {
+  const progress=new Map((imports ?? []).map(report=>[report.id,report]));
+  const updated=new Map();
+  for (const command of batch) {
+    const report=progress.get(command.spreadsheetImportId);
+    const result=results.get(command.id);
+    if (!report || !result || (!result.rejected && result.accepted!==true)) continue;
+    const next=updated.get(report.id) ?? {...report,rejections:[...report.rejections]};
+    if (result.rejected) next.rejections.push({row:command.spreadsheetRow,reason:result.rejected});
+    else next.accepted++;
+    updated.set(next.id,next);
+  }
+  return {imports:updated.size ? [...progress.values()].map(report=>updated.get(report.id) ?? report) : imports,
+    changed:[...updated.values()]};
+}
+
+function spreadsheetImportStatus(report) {
+  const rejected=report.rejections.length;
+  const pending=report.total-report.accepted-rejected;
+  return report.accepted+' accepted, '+rejected+' rejected'+(pending ? ', '+pending+' pending' : '');
+}
+
 async function sync(force=false) {
   if (onlineError.includes('Sign in again') || !session || !workspace || !key || !navigator.onLine || syncRunning || writing ||
     (!force && Date.now() < nextRetry)) return;
@@ -295,6 +318,7 @@ async function sync(force=false) {
     const rejected = batch.filter(cmd => results.get(cmd.id)?.rejected)
       .map(cmd => ({command:cmd,reason:results.get(cmd.id).rejected,at:Date.now()}));
     const queue = saved.queue.filter(cmd => !results.has(cmd.id));
+    const importProgress=updateSpreadsheetImports(saved.spreadsheetImports,batch,results);
     const base = result.workspace ?? saved.base;
     const scopeChanged = result.access !== saved.access || saved.revoked;
     const refreshLease = result.serverAt + 7*86400000 - saved.leaseUntil > 30*60000;
@@ -304,7 +328,7 @@ async function sync(force=false) {
     }
     writing = true;
     try {
-      await commit({...saved,base,actor:result.actor,access:result.access,queue,revoked:false,leaseUntil:result.serverAt+7*86400000,
+      await commit({...saved,base,actor:result.actor,access:result.access,queue,spreadsheetImports:importProgress.imports,revoked:false,leaseUntil:result.serverAt+7*86400000,
         failures:[...saved.failures,...rejected].slice(-100)});
       actor = result.actor;
       project();
@@ -312,13 +336,21 @@ async function sync(force=false) {
     retryDelay = 1000;
     nextRetry = 0;
     onlineError = '';
-    if (!rejected.length && batch.some(cmd => cmd.type === 'upsert' && cmd.section === 'clients' && results.get(cmd.id)?.accepted === true)) toast('Client synced.');
+    if (!rejected.length && batch.some(cmd => cmd.type === 'upsert' && cmd.section === 'clients' && !cmd.spreadsheetImportId && results.get(cmd.id)?.accepted === true)) toast('Client synced.');
     const rejectedBookings=rejected.filter(entry=>entry.command.type==='book');
     const acceptedBookings=batch.filter(cmd=>cmd.type==='book' && results.get(cmd.id)?.accepted===true);
     if (rejectedBookings.length) {
       const otherFailures=rejected.length-rejectedBookings.length;
       const reasons=[...new Set(rejectedBookings.map(entry=>entry.reason))].join(' / ');
       toast('Booking rejected: '+reasons+(otherFailures ? ' Other changes also failed. Review Health & backup.' : ''));
+    } else if (rejected.some(entry=>!entry.command.spreadsheetImportId)) {
+      toast(rejected.length + ' change(s) rejected. Review Health & backup.');
+    } else if (importProgress.changed.length) {
+      const report=importProgress.changed.at(-1);
+      const first=report.rejections[0];
+      toast('Import sync: '+spreadsheetImportStatus(report)+'.'+
+        (first?' Row '+first.row+': '+first.reason+' See Health & backup for import results.':
+          importProgress.changed.length>1?' See Health & backup for all import results.':''));
     } else if (rejected.length) toast(rejected.length + ' change(s) rejected. Review Health & backup.');
     else if (acceptedBookings.length) {
       const outcomes=acceptedBookings.map(cmd=>results.get(cmd.id).bookingOutcome ||
@@ -329,7 +361,7 @@ async function sync(force=false) {
       else toast('Booking changes synced. Check Bookings or Approvals for the current status.');
     }
     if (scopeChanged) {closeDialog(true);modal.replaceChildren();}
-    if (!modal.open && (result.workspace || rejected.length || scopeChanged)) render({preserve:true});
+    if (!modal.open && (result.workspace || rejected.length || scopeChanged || (route==='health' && importProgress.changed.length))) render({preserve:true});
   } catch (error) {
     if (counter !== versionCounter || !key) return;
     onlineError = errorText(error);
@@ -608,7 +640,7 @@ function render({preserve=false}={}) {
   const view=viewFor(route);
   if (chatOnly() && route==='staffChat') {
     app.innerHTML='<main id="main" class="workarea"><header class="topbar"><strong>'+html(workspace.name)+
-      ' · Office Chat</strong><div class="top-actions">'+button('My profile','myProfile')+
+      ' · Office Chat</strong><div class="top-actions">'+button('Play briefing','voicePlay')+button('My profile','myProfile')+
       button('Sign out','logout')+'</div></header><div id="notice"></div>'+
       '<p class="muted">Your office Owner or Admin can review office conversations.</p>'+
       recordViewControls(view,'recordView')+'<section id="staff-chat-page"></section></main>';
@@ -624,7 +656,9 @@ function render({preserve=false}={}) {
     '<header class="topbar"><div class="top-left"><button class="icon-btn menu-toggle" title="All sections" aria-label="All sections" data-go="allSections">'+svg('menu')+'</button>'+
     (workspace.settings.logoVisible!==false&&smallImage(workspace.settings.logo,'Company logo')?'<span class="header-logo">'+smallImage(workspace.settings.logo,'Company logo')+'</span>':'')+
     '<button class="search-launch" data-go="search">'+svg('search')+'<span>Search workspace</span><kbd>Ctrl K</kbd></button></div>'+
-    '<div class="top-actions"><button class="sync-pill" data-go="sync">Synced</button>'+
+    '<div class="top-actions"><button type="button" class="icon-btn" aria-label="Play briefing" title="Play briefing" data-go="voicePlay">▶</button>'+
+    '<button type="button" class="icon-btn" aria-label="Voice command" title="Voice command" data-go="voiceMic">🎙</button>'+
+    '<button class="sync-pill" data-go="sync">Synced</button>'+
     (canOpenStaffChat()?'<button class="icon-btn" title="Staff Chat" aria-label="Staff Chat" data-go="staffChat">💬</button>':'')+
     '<button class="icon-btn" title="Notifications" data-go="notifications">'+svg('bell')+'</button>'+
     '<button class="avatar" title="My profile" aria-label="My profile" data-go="myProfile">'+profileAvatar()+'</button>'+installControl()+'</div></header>'+
@@ -700,7 +734,8 @@ function alertsTable(rows) {
 
 function contactActions(value) {
   const digits=String(value??'').replace(/\D/g,'');
-  const phone=digits.startsWith('0')?'92'+digits.slice(1):digits;
+  const international=digits.startsWith('00')?digits.slice(2):digits.startsWith('0')?'92'+digits.slice(1):digits;
+  const phone=international.replace(/^920(?=[1-9]\d{8,9}$)/,'92');
   return phone.length>=7 ? '<span class="contact-actions"><a class="contact-call" href="tel:+'+phone+
     '">Call</a><a class="contact-wa" href="https://wa.me/'+phone+
     '" target="_blank" rel="noopener noreferrer">WhatsApp</a></span>' : '';
@@ -1350,6 +1385,7 @@ function closeDialog(force=false) {
   if (dialogDirty && !force && !confirm('Discard unsaved changes?')) return false;
   dialogDirty=false;
   if (camera) {camera.getTracks().forEach(track=>track.stop());camera=null;}
+  stopBriefingAudio();
   modal.close();
   return true;
 }
@@ -1817,6 +1853,7 @@ function companyPage() {
 
 function healthPage() {
   const rejected=saved.failures;
+  const imports=(saved.spreadsheetImports ?? []).slice().reverse();
   return heading('Health & backup','Review the local queue, cloud connection and backup controls.',button('Sync now','sync',true))+
     '<div class="dashboard-grid"><section class="panel" data-sync-diagnostics><h2>Device and sync</h2>'+list([
       ['Queued',String(saved.queue.length)],['Rejected',String(rejected.length)],['Cloud revision',String(saved.base.revision)],
@@ -1827,8 +1864,12 @@ function healthPage() {
     '<section class="panel"><h2>Drive backups</h2><p class="muted">Backups stay in the private workspace folder.</p><div class="head-actions">'+
     (actor.role==='Owner'?button('Create backup','backup')+button('Browse backups','backups'):'')+
     button('Sign out on this device','logout')+'</div></section></div>'+
+    (imports.length?'<section class="panel"><h2>Spreadsheet imports</h2>'+imports.map(report=>
+      '<details><summary>'+html(title(report.section)+' · '+displayDate(report.at)+' · '+spreadsheetImportStatus(report))+'</summary>'+
+        (report.rejections.length?sections(report.rejections,['Spreadsheet row','Reason'],item=>tr(html(item.row),html(item.reason))):
+          '<p class="muted">No rejected rows recorded.</p>')+'</details>').join('')+'</section>':'')+
     '<section class="panel"><h2>Rejected changes</h2>'+sections(rejected.slice().reverse(),['Time','Action','Reason'],row=>tr(
-      html(displayDate(row.at)),html(row.command.type),html(row.reason)))+'</section>'+
+      html(displayDate(row.at)),html(row.command.spreadsheetRow ? 'Spreadsheet row '+row.command.spreadsheetRow : row.command.type),html(row.reason)))+'</section>'+
     '<section class="panel"><h2>Conflict log</h2>'+sections(workspace.conflicts.slice().reverse().slice(0,100),['Record','Applied fields','Skipped fields'],
       row=>tr(html(row.recordId),html(row.applied.join(', ')),html(row.skipped.join(', '))))+'</section>'+
     (permitted(actor,'inventory','delete')?'<section class="panel"><h2>Recycle bin</h2>'+
@@ -1881,7 +1922,7 @@ function marketSurveyForm(row,prefill={}) {
   const values={due:today(),category:'Residential plot',size:'5 marla',terms:'Cash sale',surveySource:'Dealer interview',dealCheck:'Not recorded',demand:'Unknown',possession:'Unknown',legal:'Unknown',...(row?.values??prefill)};
   const get=key=>values[key]??'';
   const field=(key,attrs='',type='text')=>input(key,surveyFields[key],get(key),type,attrs);
-  const dropdown=(key,options)=>select(key,surveyFields[key],options,get(key),key==='category'?'Choose property type':'');
+  const dropdown=(key,options)=>select(key,surveyFields[key],options,get(key));
   const societies=[...new Set([...surveySocieties,...active('marketSurvey').map(r=>r.values.project),...active('inventory').map(r=>r.values.project)].filter(Boolean))];
   const sizes=[...new Set([...surveySizes,...active('marketSurvey').map(r=>r.values.size),...active('inventory').map(r=>r.values.size)].filter(Boolean))];
   const datalist=(key,items)=>field(key,'required list="survey-'+key+'-choices" maxlength="120"')+
@@ -1918,9 +1959,9 @@ function marketSurveyForm(row,prefill={}) {
 function marketSurveyPage(){
   const all=active('marketSurvey');
   const rows=surveyRows();const groups=surveyComparison(rows);const rank=surveyRank(rows);
-  const unique=key=>[...new Map(all.map(r=>r.values[key]).filter(Boolean).map(v=>[key==='size'?surveySizeKey(v):surveyNormalize(v),v])).values()].sort((a,b)=>a.localeCompare(b));
+  const unique=key=>[...new Set(all.map(r=>r.values[key]).filter(Boolean))].sort((a,b)=>a.localeCompare(b));
   const demandGroups=new Map();
-  for(const {values:v} of rows){const key=JSON.stringify([v.category,surveySizeKey(v.size),v.terms]);if(!demandGroups.has(key))demandGroups.set(key,{category:v.category,size:v.size,terms:v.terms,High:0,Moderate:0,Low:0,Unknown:0});demandGroups.get(key)[v.demand]++;}
+  for(const {values:v} of rows){const key=JSON.stringify([v.category,v.size,v.terms]);if(!demandGroups.has(key))demandGroups.set(key,{category:v.category,size:v.size,terms:v.terms,High:0,Moderate:0,Low:0,Unknown:0});demandGroups.get(key)[v.demand]++;}
   const demandRows=[...demandGroups.values()].sort((a,b)=>b.High-a.High||a.size.localeCompare(b.size));
 
   const valid=!surveyFilters.from||!surveyFilters.to||surveyFilters.from<=surveyFilters.to;
@@ -1933,9 +1974,9 @@ function marketSurveyPage(){
   return heading('Market Survey','Track ground-market rates and compare societies using dated observations.',
     exportsBar('marketSurvey')+(permitted(actor,'marketSurvey','add')?button('+ New survey','new:marketSurvey',true):''))+
     '<section class="panel survey-filters"><div class="panel-head"><h2>Filter survey records</h2>'+button('Clear filters','surveyReset')+'</div><div class="form-grid">'+
-    select('surveyProject','Society',unique('project'),unique('project').find(v=>surveyNormalize(v)===surveyNormalize(surveyFilters.project))||surveyFilters.project,'All societies')+
+    select('surveyProject','Society',unique('project'),surveyFilters.project,'All societies')+
     select('surveyCategory','Property type',surveyCategories,surveyFilters.category,'All types')+
-    select('surveySize','Size',unique('size'),unique('size').find(v=>surveySizeKey(v)===surveySizeKey(surveyFilters.size))||surveyFilters.size,'All sizes')+
+    select('surveySize','Size',unique('size'),surveyFilters.size,'All sizes')+
     select('surveyTerms','Transaction type',surveyTerms,surveyFilters.terms,'All transactions')+
     input('surveyFrom','From',surveyFilters.from,'date')+input('surveyTo','Through',surveyFilters.to,'date')+
     '<label class="wide">Search block, source or notes<input id="list-filter" type="search" value="'+html(filter)+'" placeholder="Search surveys…"></label></div></section>'+
@@ -1961,11 +2002,9 @@ function marketSurveyPage(){
 }
 function showSurveyHistory(key) {
   if(!available('marketSurvey')) throw new Error('Survey permission denied');
-  const parts=JSON.parse(decodeURIComponent(key));
-  if(!Array.isArray(parts)||parts.length!==5) throw new Error('Invalid survey history');
-  const [project,block,category,size,terms]=parts;
-  const normalized=surveySegmentKey({project,block,category,size,terms});
-  const rows=surveyFilter(active('marketSurvey')).filter(({values:v})=>surveySegmentKey(v)===normalized);
+  const normalized=JSON.parse(decodeURIComponent(key)).map(surveyNormalize);
+  if(normalized.length!==5) throw new Error('Invalid survey history');
+  const rows=surveyFilter(active('marketSurvey')).filter(({values:v})=>[v.project,v.block,v.category,v.size,v.terms].map(surveyNormalize).every((value,i)=>value===normalized[i]));
   const dateGroups=new Map();
   for(const {values:v} of rows){if(v.priceMin&&v.priceMax){if(!dateGroups.has(v.due))dateGroups.set(v.due,[]);dateGroups.get(v.due).push((Number(v.priceMin)+Number(v.priceMax))/2);}}
   const points=[...dateGroups.entries()].sort(([a],[b])=>a.localeCompare(b)).map(([day,prices])=>({day,value:prices.reduce((a,b)=>a+b,0)/prices.length}));
@@ -2264,10 +2303,11 @@ async function phoneNotifications() {
   const {publicKey,preferences}=status;
   if (!workspace || workspace.companyId!==identity.companyId || saved?.deviceId!==identity.deviceId) return;
   formPanel('Phone notifications','Choose which alerts to receive on this phone.',
-    (owner ? select('lead','New lead',[['yes','On'],['no','Off']],preferences?.lead===false?'no':'yes')+
-    select('followup','Follow-up due today',[['yes','On'],['no','Off']],preferences?.followup===false?'no':'yes') : '')+
+    (owner ? select('lead','New lead',[['yes','On'],['no','Off']],preferences?.lead===false?'no':'yes') : '')+
+    (available('followups') ? select('followup','Due and overdue follow-ups',[['yes','On'],['no','Off']],preferences?.followup===false?'no':'yes') : '')+
     (canOpenStaffChat() ? select('chat','Staff Chat',[['yes','On'],['no','Off']],preferences?.chat===false?'no':'yes') : '')+
-    (preferences?'<div class="wide">'+button('Send test notification','phonePushTest')+
+    '<div class="wide">'+button('Test display on this phone','phoneDisplayTest')+'</div>'+
+    (preferences?'<div class="wide">'+button('Send remote push test','phonePushTest')+
       button('Disable on this phone','phonePushRemove')+'</div>':''),
     async data=>{
       if (Notification.permission==='default' && await Notification.requestPermission()!=='granted')
@@ -2450,7 +2490,88 @@ function recoverPendingChanges() {
     }});
 }
 
+let officeMic;
+let briefingAudioActive=false;
+function stopBriefingAudio() {
+  if (!briefingAudioActive) return;
+  briefingAudioActive=false;
+  window.speechSynthesis?.cancel();
+}
+modal.addEventListener('close',()=>{if (!modal.open) stopBriefingAudio();});
+
+function stopOfficeVoice() {
+  officeMic?.abort();
+  officeMic=undefined;
+  briefingAudioActive=false;
+  window.speechSynthesis?.cancel();
+}
+
+function officeVoiceSettings() {
+  try {return JSON.parse(localStorage.getItem('asaas-office-voice:'+profilePhotoKey())) || {};}
+  catch {return {};}
+}
+
+function playOfficeBriefing(onlyOverdue=false) {
+  stopOfficeVoice();
+  const day=today();
+  const rows=available('followups')?briefingRows(active('followups'),day).filter(row=>!onlyOverdue || row.values.due<day):[];
+  const overdue=rows.filter(row=>row.values.due<today()).length;
+  const settings=officeVoiceSettings();
+  const phone=row=>String(active('leads').find(lead=>lead.id===row.values.lead)?.values.phone||'').replace(/\D/g,'');
+  const callReady=rows.filter(row=>phone(row).length>=7).length;
+  const message=available('followups') ?
+    'Follow-ups: '+(rows.length-overdue)+' due today, '+overdue+' overdue. '+callReady+' with phone numbers, '+(rows.length-callReady)+' without phone numbers.' :
+    'Follow-ups are unavailable for this account.';
+  const detail=rows.map((row,index)=>({
+    label:row.values.due<today()?'Overdue':'Due today',
+    name:row.values.name||'Follow-up '+(index+1),phone:phone(row),id:row.id
+  }));
+  if (!showDialog('Follow-up briefing','<p>'+html(message)+'</p>'+
+    detail.map(row=>'<div class="pair"><span>'+html(row.label)+' · '+html(row.name)+'</span>'+
+      '<span>'+actionLink('Open','details:followups:'+row.id)+contactActions(row.phone)+'</span></div>').join('')+
+    '<div class="dialog-actions">'+button('Stop audio','voiceStop')+button('Voice settings','officeVoiceSettings')+'</div>')) return;
+  const audio=detail.map((row,index)=>row.label+'. '+(settings.names ? row.name : 'Follow-up '+(index+1))+
+    (row.phone.length>=7 ? '. Phone number available.' : '. Phone number missing.'));
+  briefingAudioActive=speakOffice(['Welcome back, '+displayName()+'.',message,...audio].join(' '));
+  if (!briefingAudioActive) toast('Briefing audio is unavailable. The list is on screen.');
+}
+
+function startOfficeMic() {
+  const Recognition=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if (!Recognition) return toast('Voice commands are unavailable in this browser. Use Play briefing or the menu.');
+  stopOfficeVoice();
+  const recognition=new Recognition();
+  officeMic=recognition;
+  recognition.lang=officeVoiceSettings().language==='ur'?'ur-PK':'en-PK';
+  recognition.onresult=event=>{
+    if (officeMic!==recognition || !key || !workspace) return;
+    const result=voiceCommand(event.results[0][0].transcript);
+    officeMic=undefined;
+    if (result==='play') return playOfficeBriefing();
+    if (result==='stop') return stopOfficeVoice();
+    if (result==='overdue' && available('followups')) return playOfficeBriefing(true);
+    if (result && available(result)) return navigation(result);
+    toast('Try: Leads kholo, Inventory kholo, or Aaj ke follow-ups sunao.');
+  };
+  recognition.onerror=()=>{if(officeMic===recognition) toast('Mic unavailable. Use Play briefing or the menu.');};
+  recognition.onend=()=>{if(officeMic===recognition) officeMic=undefined;};
+  try {recognition.start();toast('Listening for a voice command…');}
+  catch {officeMic=undefined;toast('Could not start the microphone.');}
+}
+
 async function action(raw) {
+  if (raw==='voicePlay') return playOfficeBriefing();
+  if (raw==='voiceStop') return stopOfficeVoice();
+  if (raw==='voiceMic') return startOfficeMic();
+  if (raw==='officeVoiceSettings') {
+    const settings=officeVoiceSettings();
+    return formPanel('Voice settings','Choose when Asaas speaks and what it reads aloud.',
+      select('welcome','Voice welcome',[['yes','On'],['no','Off']],settings.welcome?'yes':'no')+
+      select('names','Read customer or follow-up names aloud',[['yes','On'],['no','Off']],settings.names?'yes':'no')+
+      select('language','Voice command language',[['en','English / Roman Urdu'],['ur','Urdu']],settings.language||'en'),async data=>{
+        localStorage.setItem('asaas-office-voice:'+profilePhotoKey(),JSON.stringify({welcome:data.welcome==='yes',names:data.names==='yes',language:data.language}));
+      });
+  }
   if (raw === 'staffChat') return navigation('staffChat');
   const [verb,first,second,third,fourth,fifth]=raw.split(':');
   if (verb==='surveyReset'&&route==='marketSurvey') {surveyFilters={project:'',category:'',size:'',terms:'',from:'',to:''};filter='';surveyDetailLimit=50;return render({preserve:true});}
@@ -2462,7 +2583,7 @@ async function action(raw) {
     if(!row||row.values.category!=='Residential plot'||row.values.terms!=='Cash sale') throw new Error('Residential cash plot survey unavailable');
     const v=row.values;
     if (verb==='surveyToInventory') return recordForm('inventory',undefined,{project:v.project,location:v.block,size:v.size,category:'Residential plot',status:'Available',...(available('dealers')&&active('dealers').some(r=>r.id===v.dealer)?{dealer:v.dealer}:{})});
-    return showDialog('Available inventory matching survey',inventoryCards(surveyInventoryMatches(active('inventory'),v)));
+    return showDialog('Available inventory matching survey',inventoryCards(matchingPlots(active('inventory'),{society:v.project,block:v.block,size:v.size})));
   }
   if (verb==='surveyForLead') {
     if(!available('marketSurvey')||!available('leads')) throw new Error('Survey or lead permission denied');
@@ -2472,18 +2593,11 @@ async function action(raw) {
       sections(rows,['Society / block','Size','Asking range','Survey date',''],r=>tr(html(r.values.project+' · '+r.values.block),html(r.values.size),html(surveyPriceRange(r.min,r.max)),html(r.latest),actionLink('History','surveyHistory:'+encodeURIComponent(JSON.stringify([r.values.project,r.values.block,r.values.category,r.values.size,r.values.terms])))))+
       (available('inventory')?button('Find matching live inventory','savedPlotMatches:'+lead.id,true):''));
   }
-  if(verb==='surveyForDealer') {
-    if(!available('marketSurvey')||!available('dealers')||!permitted(actor,'marketSurvey','add')) throw new Error('Survey or dealer permission denied');
-    const dealer=active('dealers').find(r=>r.id===first);
-    if(!dealer) throw new Error('Dealer unavailable');
-    const v=dealer.values;
-    return marketSurveyForm(undefined,{dealer:dealer.id,sourceName:v.name||'',phone:v.phone||'',rate:v.rate||'',surveySource:'Dealer interview'});
-  }
   if(verb==='surveyForInventory') {
     if(!available('marketSurvey')||!available('inventory')) throw new Error('Survey or inventory permission denied');
     const row=active('inventory').find(r=>r.id===first);if(!row) throw new Error('Inventory unavailable');
     if(!permitted(actor,'marketSurvey','add')) {if(modal.open&&!closeDialog())return;navigation('marketSurvey');return;}
-    return marketSurveyForm(undefined,{project:row.values.project,block:row.values.location,size:row.values.size,category:surveyInventoryCategory(row.values.category),...(available('dealers')&&active('dealers').some(r=>r.id===row.values.dealer)?{dealer:row.values.dealer}:{})});
+    return marketSurveyForm(undefined,{project:row.values.project,block:row.values.location,size:row.values.size,...(surveyCategories.includes(row.values.category)?{category:row.values.category}:{}),...(available('dealers')&&active('dealers').some(r=>r.id===row.values.dealer)?{dealer:row.values.dealer}:{})});
   }
 
   if (verb==='rescheduleVisit') {
@@ -2601,15 +2715,16 @@ async function action(raw) {
     return;
   }
   if (verb==='setupDeviceUnlock') return formPanel('Set up device unlock',
-    'Confirm your CRM PIN, then follow your device’s prompts. You may be asked to verify twice.',
-    input('pin','Current CRM PIN','','password','required inputmode="numeric" autocomplete="current-password"'),
-    async ({pin})=>{
+    'Confirm your account password and follow the phone’s device verification prompts.',
+    input('password','Current account password','','password','required autocomplete="current-password"'),
+    async ({password})=>{
       if (writing) throw new Error('Wait for the current save to finish');
       writing=true;
       try {
         const vault=await getVault();
         if(vault?.generation!==generation) throw new Error('Lock and reopen this workspace before changing device unlock');
-        generation=await enableDeviceUnlock(pin,vault,actor.email||'CRM workspace');
+        generation=await enableDeviceUnlock(password,vault,actor.email||'Asaas');
+        localStorage.setItem(quickPinAccount,JSON.stringify([actor.email,workspace.companyId]));
         deviceUnlockEnabled=true;
       } finally {writing=false;}
     },{label:'Enable device unlock'});
@@ -2632,7 +2747,8 @@ async function action(raw) {
     (profilePhoto()?button('Remove photo','removeProfilePhoto'):'')+
     
     ((actor.role==='Owner'||canOpenStaffChat())?button('Phone notifications','phoneNotifications',true):'')+
-    button('Set 6-digit device PIN','quickPinSetup')+button('Lock workspace','lock')+button('Sign out','logout')+'</div>');
+    (deviceUnlockEnabled?button('Remove device unlock','removeDeviceUnlock'):button('Enable device unlock','setupDeviceUnlock'))+
+    button('Voice settings','officeVoiceSettings')+button('Set 6-digit device PIN','quickPinSetup')+button('Lock workspace','lock')+button('Sign out','logout')+'</div>');
   if (verb==='quickPinSetup') return formPanel('Set 6-digit device PIN','Use on a trusted device. Confirm your current account password.',
     input('password','Current account password','','password','required autocomplete="current-password"')+
     input('pin','New device PIN','','password','required pattern="[0-9]{6}" maxlength="6" inputmode="numeric" autocomplete="new-password"')+
@@ -3127,7 +3243,7 @@ async function action(raw) {
       if(subscription) await subscription.unsubscribe();
       closeDialog(true);
     }
-    return toast(verb==='phonePushTest'?'Test notification sent':'Phone notifications disabled');
+    return toast(verb==='phonePushTest'?'Push sender accepted the test. Check this phone for the alert.':'Phone notifications disabled');
   }
   if (verb==='dialogClose') return closeDialog();
   if (verb==='back') {
@@ -3299,6 +3415,9 @@ function installControl() {
 }
 
 function authView(mode,message='',notice='') {
+  deviceUnlockAttempt?.abort();
+  deviceUnlockAttempt=undefined;
+  stopOfficeVoice();
   staffChat?.reset();
   themeApply({});
   const signedOut = mode === 'signin';
@@ -3330,6 +3449,7 @@ function authView(mode,message='',notice='') {
     (signedOut&&!recovering?'<div class="auth-account-actions">'+
       '<button class="text-button" type="button" id="create-account">Create account</button>'+
       '<button class="text-button" type="button" id="forgot-password">Forgot password?</button></div>':'')+
+    (deviceUnlockEnabled && ['signin','quickPin'].includes(mode) && !resetPasswordMode ? '<button class="secondary" type="button" data-go="deviceUnlock">Unlock with this device</button>' : '')+
     (mode==='quickPin'?'<button class="text-button" type="button" data-go="accountLogin">Use email and password</button>':'')+
     (recovering || mode==='resetPassword' || mode==='retryWorkspace'?'<button class="text-button" type="button" data-go="accountLogin">Back to login</button>':'')+
     '</div></section></main>';
@@ -3413,6 +3533,14 @@ async function enroll(id,initialWorkspace) {
   const nextGeneration=await seal(derivedKey,nextSalt,local,vault?.generation,undefined,keepPrevious);
   if (form && !form.isConnected) return;
   salt=nextSalt;key=derivedKey;generation=nextGeneration;saved=local;
+  deviceUnlockEnabled=Boolean(!keepPrevious && vault?.biometric);
+  try {
+    if (!keepPrevious && (vault?.fastPin || vault?.biometric)) {
+      localStorage.setItem(quickPinAccount,JSON.stringify([verified.email,id]));
+    } else {
+      localStorage.removeItem(quickPinAccount);
+    }
+  } catch { /* Device shortcuts depend on browser storage. */ }
   rememberLoginWorkspace(local);
   loginPassword=undefined;
   enter({fresh:true});
@@ -3431,11 +3559,14 @@ async function initialize(offerPin=true) {
       const account=JSON.parse(localStorage.getItem(quickPinAccount));
       if (Array.isArray(account) && account.length===2 && account.every(value=>typeof value==='string')) {
         selectPasswordVault(...account);
-        if ((await getVault())?.fastPin && !key) return authView('quickPin');
+        const vault=await getVault();
+        deviceUnlockEnabled=Boolean(vault?.biometric);
+        if (vault?.fastPin && !key) return authView('quickPin');
+        if (vault?.biometric && !key) return authView('signin');
       }
     } catch {}
   }
-  if(!key) authView('signin');
+  if(!key) {deviceUnlockEnabled=false;authView('signin');}
 }
 
 function reopenVault(vault,output) {
@@ -3450,8 +3581,10 @@ function reopenVault(vault,output) {
 }
 
 async function useDeviceUnlock(button,automatic=false) {
-  if (unlockInProgress) return;
-  unlockInProgress=true;
+  if (!button.isConnected || deviceUnlockAttempt) return;
+  const attempt=new AbortController();
+  deviceUnlockAttempt=attempt;
+  const isCurrent=()=>button.isConnected && deviceUnlockAttempt===attempt && !attempt.signal.aborted;
   button.disabled=true;
   const card=button.closest('.auth-card');
   card?.classList.add('auth-verifying');
@@ -3459,17 +3592,27 @@ async function useDeviceUnlock(button,automatic=false) {
   button.textContent='Waiting for device verification…';
   try {
     const vault=await getVault();
-    const output=await unlockWithDevice(vault);
-    if ((await getVault())?.generation!==vault.generation) throw new Error('The saved workspace changed. Try again.');
+    if (!isCurrent()) return;
+    const output=await unlockWithDevice(vault,attempt.signal);
+    if (!isCurrent()) return;
+    const latestVault=await getVault();
+    if (!isCurrent()) return;
+    if (latestVault?.generation!==vault.generation) throw new Error('The saved workspace changed. Try again.');
+    if (output.data.revoked || !output.data.session?.until ||
+        Math.min(output.data.session.until,output.data.leaseUntil)<=Date.now()) {
+      await initialize(false);
+      return authError('Your session expired. Sign in with your account password.');
+    }
     reopenVault(vault,output);
   } catch (error) {
+    if (!isCurrent()) return;
     if (automatic) {
       authError('Tap Use fingerprint / device unlock to retry, or enter your CRM PIN.');
     } else {
       authError(error.name==='NotAllowedError'?'Device verification was cancelled. Try again or use your CRM PIN.':errorText(error));
     }
   } finally {
-    unlockInProgress=false;
+    if (deviceUnlockAttempt===attempt) deviceUnlockAttempt=undefined;
     button.disabled=false;
     button.textContent=label;
     card?.classList.remove('auth-verifying');
@@ -3500,6 +3643,11 @@ function enter({fresh=false}={}) {
   route=route||'dashboard';
   history.replaceState({section:route},'',route==='dashboard'?location.pathname:'#'+route);
   render();
+  if (!saved.revoked) {
+    const greeting='Welcome back, '+displayName()+'.';
+    toast(greeting);
+    if (officeVoiceSettings().welcome) speakOffice(greeting);
+  }
   if (navigator.onLine && (!fresh || saved.queue.length)) void sync(true);
 }
 
@@ -3773,7 +3921,7 @@ modal.addEventListener('cancel',event=>{if (dialogDirty) {event.preventDefault()
 window.addEventListener('popstate',()=>{
   if (!key) return;
   if (modal.open&&!closeDialog()) {history.pushState({section:route},'','#'+route);return;}
-  const go=history.state?.section ?? 'dashboard';
+  const go=history.state?.section ?? (location.hash.slice(1) || 'dashboard');
   route=available(go)?go:'dashboard';
   const view=scrollPositions.get(route);
   filter=view?.filter??'';statusFilter=view?.statusFilter??'';sort=view?.sort??'recent';
@@ -3903,11 +4051,12 @@ async function importForm(section) {
         rows=await readWorkbook(data.file);
         if(rows.length>201||rows.some(row=>row.length>80)) throw new Error('Use a sheet with up to 200 rows and 80 columns');
       } else rows=parseCsv(await data.file.text());
-      rows=rows.filter(row=>row.some(value=>String(value).trim()));
-      if (rows.length<2||rows.length>201||rows[0].length>80) throw new Error('Include a header and 1–200 records');
-      const [header,...records]=rows;
+      const present=rows.map((cells,index)=>({cells,rowNumber:index+1}))
+        .filter(row=>row.cells.some(value=>String(value).trim()));
+      if (present.length<2||present.length>201||present[0].cells.length>80) throw new Error('Include a header and 1–200 records');
+      const [header,...records]=present;
       dialogDirty=false;
-      setTimeout(()=>importMapping(section,header,records),0);
+      setTimeout(()=>importMapping(section,header.cells,records),0);
     },{label:'Map columns'});
 }
 
@@ -3927,23 +4076,29 @@ function importMapping(section,header,rows) {
       try {
         let projected=workspace;
         const queue=[];
-        for(const [index,row] of rows.entries()){
+        const importId=crypto.randomUUID();
+        for(const {cells,rowNumber} of rows){
           const patch=Object.fromEntries(Object.entries(mapping).filter(([,column])=>column!=='')
-            .map(([key,column])=>[key,String(row[Number(column)]??'').trim()]));
+            .map(([key,column])=>[key,String(cells[Number(column)]??'').trim()]));
           if (section==='inventory'&&!patch.status) patch.status='Available';
           if (section==='leads'&&!patch.stage) patch.stage='New';
           const cmd={type:'upsert',id:crypto.randomUUID(),recordId:crypto.randomUUID(),section,baseVersion:0,
-            date:today(),at:Date.now(),deviceId:saved.deviceId,companyId:workspace.companyId,patch};
+            date:today(),at:Date.now(),deviceId:saved.deviceId,companyId:workspace.companyId,
+            spreadsheetImportId:importId,spreadsheetRow:rowNumber,patch};
           try {
             for(const key of amountKeys) if(patch[key]) cents(patch[key]);
             projected=applyLocal(projected,cmd);
-          } catch(error){throw new Error('Spreadsheet row '+(index+2)+': '+errorText(error));}
+          } catch(error){throw new Error('Spreadsheet row '+rowNumber+': '+errorText(error));}
           queue.push(cmd);
         }
-        await commit({...saved,queue:[...saved.queue,...queue]});
+        const reports=saved.spreadsheetImports ?? [];
+        const pending=reports.filter(report=>report.accepted+report.rejections.length<report.total);
+        const completed=reports.filter(report=>report.accepted+report.rejections.length===report.total).slice(-20);
+        const report={id:importId,section,total:rows.length,accepted:0,rejections:[],at:Date.now()};
+        await commit({...saved,queue:[...saved.queue,...queue],spreadsheetImports:[...completed,...pending,report]});
         workspace=projected;
       } finally {writing=false;}
-      toast(rows.length+' records imported');
+      toast(rows.length+' spreadsheet row(s) saved on this device. Sync pending.');
       void sync();
     },{label:'Import '+rows.length+' records'});
 }

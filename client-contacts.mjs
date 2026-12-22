@@ -69,7 +69,7 @@ export function parseContacts(text) {
 }
 
 function localPhone(digits) {
-  return digits.replace(/^(?:0092|92)(?=\d{10}$)/,'0');
+  return digits.replace(/^(?:0092|92)0?(?=[1-9]\d{8,9}$)/,'0');
 }
 
 function phoneKey(value) {

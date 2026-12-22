@@ -80,7 +80,7 @@ export async function seal(key,salt,data,expected,biometric,keepPrevious=false) 
 export async function unlock(pin,vault) {
   const key = await makeKey(pin,vault.salt);
   try { return await openWithKey(key,vault); }
-  catch { throw new Error('PIN is incorrect or saved data is damaged'); }
+  catch { throw new Error('Account password is incorrect or saved data is damaged'); }
 }
 
 async function openWithKey(key,vault) {
@@ -94,8 +94,8 @@ export function canUseDeviceUnlock() {
 
 const randomBytes = size => crypto.getRandomValues(new Uint8Array(size));
 
-async function deviceKey(credentialId,seed) {
-  const credential=await navigator.credentials.get({publicKey:{
+async function deviceKey(credentialId,seed,signal) {
+  const credential=await navigator.credentials.get({signal,publicKey:{
     challenge:randomBytes(32),timeout:60000,userVerification:'required',
     allowCredentials:[{type:'public-key',id:credentialId}],
     extensions:{prf:{eval:{first:seed}}}
@@ -108,12 +108,12 @@ async function deviceKey(credentialId,seed) {
   return crypto.subtle.importKey('raw',output,'AES-GCM',false,['wrapKey','unwrapKey']);
 }
 
-export async function enableDeviceUnlock(pin,vault,accountLabel) {
+export async function enableDeviceUnlock(password,vault,accountLabel) {
   if (!canUseDeviceUnlock()||!await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable())
     throw new Error('This browser or device does not support built-in device unlock.');
-  const pinKey=await derivePinKey(pin,vault.salt,true);
+  const pinKey=await derivePinKey(password,vault.salt,true);
   try { await openWithKey(pinKey,vault); }
-  catch { throw new Error('PIN is incorrect or saved data is damaged'); }
+  catch { throw new Error('Account password is incorrect or saved data is damaged'); }
   const seed=randomBytes(32);
   const credential=await navigator.credentials.create({publicKey:{
     rp:{name:'Property Workspace CRM'},
@@ -141,10 +141,10 @@ export async function removeDeviceUnlock(vault) {
   return generation;
 }
 
-export async function unlockWithDevice(vault) {
+export async function unlockWithDevice(vault,signal) {
   if (!vault?.biometric||!canUseDeviceUnlock()) throw new Error('Use your CRM PIN to open this device.');
   const {credentialId,seed,iv,wrappedKey}=vault.biometric;
-  const wrappingKey=await deviceKey(credentialId,seed);
+  const wrappingKey=await deviceKey(credentialId,seed,signal);
   const key=await crypto.subtle.unwrapKey('raw',wrappedKey,wrappingKey,{name:'AES-GCM',iv},
     'AES-GCM',false,['encrypt','decrypt']);
   return openWithKey(key,vault);

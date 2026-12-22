@@ -416,6 +416,7 @@ function statusView() {
     pill.textContent=status;
     pill.dataset.state = !offline && onlineError ? 'error' : offline || pending ? 'pending' : 'ok';
     pill.title=onlineError || status;
+    pill.setAttribute('aria-label',status+' · Sync');
   }
   const banner = one('#notice');
   if (banner) {
@@ -664,7 +665,8 @@ function render({preserve=false}={}) {
     '<button class="avatar" title="My profile" aria-label="My profile" data-go="myProfile">'+profileAvatar()+'</button>'+installControl()+'</div></header>'+
     mobileDock()+'<main id="main" tabindex="-1"><div id="notice"></div>'+
     (route === 'dashboard' ? '' : '<div class="crumb"><button data-go="back">'+svg('back')+' Back</button><span>Dashboard <span class="muted">/</span> '+html(title(route))+'</span></div>')+
-    groupTabs()+(hasRecords?recordViewControls(view,'recordView'):'')+contents+'</main></div></div>';
+    groupTabs()+'<div id="welcome-playback" class="welcome-playback" '+(pendingWelcome?'':'hidden')+'><button type="button" class="secondary" data-go="voiceWelcome">▶ Play welcome</button></div>'+
+    (hasRecords?recordViewControls(view,'recordView'):'')+contents+'</main></div></div>';
   applyRecordView(one('#main'),view);
   if (route==='staffChat') {
     if (staffChat) staffChat.mountPage(one('#staff-chat-page'));
@@ -2500,27 +2502,34 @@ function stopBriefingAudio() {
 modal.addEventListener('close',()=>{if (!modal.open) stopBriefingAudio();});
 
 function stopOfficeVoice() {
+  pendingWelcome='';
+  welcomeAttempt++;
+  showWelcomePlayback();
   officeMic?.abort();
   officeMic=undefined;
   briefingAudioActive=false;
   window.speechSynthesis?.cancel();
 }
 
+let pendingWelcome='';
+let welcomeAttempt=0;
+
+function showWelcomePlayback() {
+  const host=one('#welcome-playback');
+  if (!host) return;
+  host.hidden=!pendingWelcome;
+}
+
 function playWelcomeVoice(greeting) {
-  const header=one('.topbar .top-actions');
-  if (!header) return;
-  const offerPlayback=()=>{
-    if (!header.isConnected || !key || one('[data-go="voiceWelcome"]',header)) return;
-    const play=document.createElement('button');
-    play.type='button';
-    play.className='icon-btn';
-    play.dataset.go='voiceWelcome';
-    play.title='Play welcome message';
-    play.setAttribute('aria-label',play.title);
-    play.textContent='🔊';
-    header.prepend(play);
+  const attempt=++welcomeAttempt;
+  const setPending=()=>{
+    if (!key || attempt!==welcomeAttempt) return;
+    pendingWelcome=greeting;
+    showWelcomePlayback();
   };
-  speakOffice(greeting,offerPlayback);
+  pendingWelcome='';
+  showWelcomePlayback();
+  if (!speakOffice(greeting,setPending,officeVoiceSettings().voice)) setPending();
 }
 
 function officeVoiceSettings() {
@@ -2549,7 +2558,7 @@ function playOfficeBriefing(onlyOverdue=false) {
     '<div class="dialog-actions">'+button('Stop audio','voiceStop')+button('Voice settings','officeVoiceSettings')+'</div>')) return;
   const audio=detail.map((row,index)=>row.label+'. '+(settings.names ? row.name : 'Follow-up '+(index+1))+
     (row.phone.length>=7 ? '. Phone number available.' : '. Phone number missing.'));
-  briefingAudioActive=speakOffice([message,...audio].join(' '),()=>toast('Voice playback is unavailable. Your follow-up list is on screen.'));
+  briefingAudioActive=speakOffice([message,...audio].join(' '),()=>toast('Voice playback is unavailable. Your follow-up list is on screen.'),settings.voice);
   if (!briefingAudioActive) toast('Briefing audio is unavailable. The list is on screen.');
 }
 
@@ -2578,8 +2587,7 @@ function startOfficeMic() {
 
 async function action(raw) {
   if (raw==='voiceWelcome') {
-    one('[data-go="voiceWelcome"]')?.remove();
-    return playWelcomeVoice('Welcome back, '+displayName()+'.');
+    return playWelcomeVoice(pendingWelcome || 'Welcome back, '+displayName()+'.');
   }
   if (raw==='voicePlay') return playOfficeBriefing();
   if (raw==='voiceStop') return stopOfficeVoice();
@@ -2588,9 +2596,10 @@ async function action(raw) {
     const settings=officeVoiceSettings();
     return formPanel('Voice settings','Choose when Asaas speaks and what it reads aloud.',
       select('welcome','Voice welcome',[['yes','On'],['no','Off']],settings.welcome!==false?'yes':'no')+
+      select('voice','Speaking voice',[['auto','Device default'],['male','Male'],['female','Female']],settings.voice||'auto')+
       select('names','Read customer or follow-up names aloud',[['yes','On'],['no','Off']],settings.names?'yes':'no')+
       select('language','Voice command language',[['en','English / Roman Urdu'],['ur','Urdu']],settings.language||'en'),async data=>{
-        localStorage.setItem('asaas-office-voice:'+profilePhotoKey(),JSON.stringify({welcome:data.welcome==='yes',names:data.names==='yes',language:data.language}));
+        localStorage.setItem('asaas-office-voice:'+profilePhotoKey(),JSON.stringify({welcome:data.welcome==='yes',names:data.names==='yes',language:data.language,voice:data.voice}));
       });
   }
   if (raw === 'staffChat') return navigation('staffChat');
@@ -3441,6 +3450,15 @@ function authView(mode,message='',notice='') {
   stopOfficeVoice();
   staffChat?.reset();
   themeApply({});
+  if (mode==='deviceFirst') {
+    app.innerHTML='<main id="main" class="auth"><section class="auth-card"><div class="auth-brand">'+
+      '<img alt="" src="'+appIcon+'"><div><b>'+html(appName)+'</b></div></div>'+
+      '<div class="auth-content"><h1>Unlock Asaas</h1>'+
+      '<button class="primary" type="button" data-go="deviceUnlock">Unlock with Face ID or fingerprint</button>'+
+      '<button class="text-button" type="button" data-go="accountLogin">Use email and password</button>'+
+      '</div></section></main>';
+    return;
+  }
   const signedOut = mode === 'signin';
   const recovering = signedOut && resetPasswordMode;
   const inputs = mode==='quickPin' ?
@@ -3582,8 +3600,14 @@ async function initialize(offerPin=true) {
         selectPasswordVault(...account);
         const vault=await getVault();
         deviceUnlockEnabled=Boolean(vault?.biometric);
+        if (vault?.biometric && !key && canUseDeviceUnlock()) {
+          authEmail=account[0];
+          authView('deviceFirst');
+          const button=one('[data-go="deviceUnlock"]');
+          if (button) void useDeviceUnlock(button,true);
+          return;
+        }
         if (vault?.fastPin && !key) return authView('quickPin');
-        if (vault?.biometric && !key) return authView('signin');
       }
     } catch {}
   }
@@ -3627,8 +3651,8 @@ async function useDeviceUnlock(button,automatic=false) {
     reopenVault(vault,output);
   } catch (error) {
     if (!isCurrent()) return;
-    if (automatic) {
-      authError('Tap Unlock with Face ID or fingerprint to retry, or use your regular login.');
+    if (automatic || !one('#auth-error')) {
+      authView('signin','Device unlock was unavailable. Enter your account password or retry device unlock.');
     } else {
       authError(error.name==='NotAllowedError'?'Device verification was cancelled. Try again or use your CRM PIN.':errorText(error));
     }

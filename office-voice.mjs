@@ -15,26 +15,43 @@ export function briefingRows(rows,date) {
     .sort((a,b)=>a.values.due.localeCompare(b.values.due) || String(a.values.name).localeCompare(String(b.values.name)));
 }
 
-export function preferredOfficeVoice(voices) {
+export function preferredOfficeVoice(voices, preference) {
   const english = voices.filter(voice => voice.localService && /^en(?:[-_]|$)/i.test(voice.lang));
-  return english.find(voice => /premium|enhanced|natural|neural/i.test(voice.name))
-    ?? english.find(voice => /^en[-_](PK|IN|GB)$/i.test(voice.lang))
-    ?? english.find(voice => voice.default)
-    ?? english[0];
+  // SpeechSynthesisVoice exposes names and locale, but no gender field.
+  const knownNames = {
+    male: /\b(male|daniel|alex|oliver|aaron|fred|george|gordon|lee|rishi|tom)\b/i,
+    female: /\b(female|samantha|karen|moira|tessa|serena|fiona|ava|allison|kate|zira|susan|veena)\b/i
+  };
+  const names=Object.hasOwn(knownNames,preference) ? knownNames[preference] : undefined;
+  const matching=names ? english.filter(voice=>names.test(voice.name)) : english;
+  const choices=matching.length ? matching : english;
+  return choices.find(voice => /premium|enhanced|natural|neural/i.test(voice.name))
+    ?? choices.find(voice => /^en[-_](PK|IN|GB)$/i.test(voice.lang))
+    ?? choices.find(voice => voice.default)
+    ?? choices[0];
 }
 
-export function speakOffice(text, onBlocked) {
+export function speakOffice(text, onBlocked, preference) {
   const synth=window.speechSynthesis;
   if (!synth || !window.SpeechSynthesisUtterance) return false;
   synth.cancel();
   const speech=new window.SpeechSynthesisUtterance(text);
-  const voice=preferredOfficeVoice(synth.getVoices());
+  const voice=preferredOfficeVoice(synth.getVoices(),preference);
   if (voice) speech.voice=voice;
   speech.lang=voice?.lang ?? 'en-GB';
   speech.rate=0.92;
+  const startupCheck=onBlocked ? setTimeout(onBlocked,2500) : undefined;
+  speech.onstart=()=>clearTimeout(startupCheck);
+  speech.onend=()=>clearTimeout(startupCheck);
   speech.onerror=event=>{
+    clearTimeout(startupCheck);
     if (event.error!=='canceled' && event.error!=='interrupted') onBlocked?.();
   };
-  synth.speak(speech);
-  return true;
+  try {
+    synth.speak(speech);
+    return true;
+  } catch {
+    clearTimeout(startupCheck);
+    return false;
+  }
 }

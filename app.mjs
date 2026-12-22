@@ -50,6 +50,7 @@ const amountKeys = new Set(['price','salary','budget','amount']);
 const displayDate = value => value ? new Date(value).toLocaleString() : '—';
 let saved, key, salt, generation, workspace, session, actor, authEmail = '', emailRequested = false;
 let route = 'dashboard', filter = '', statusFilter = '', sort = 'recent', limit = 50, pipeline = false;
+let queuedSyncTimer;
 let syncRunning = false, writing = false, nextRetry = 0, retryDelay = 1000, onlineError = '';
 let passwordMode=false, resetPasswordMode=false, staffCodeMode=false;
 let reportFrom='',reportTo='',dashboardFrom='',dashboardTo='';
@@ -268,7 +269,7 @@ async function saveCommand(partial) {
     if (cmd.section === 'clients' && cmd.type === 'upsert') toast('Client saved on this device. Sync pending.');
     if (cmd.type==='book') toast('Booking saved on this device. Sync pending.');
   } finally { writing = false; }
-  if (navigator.onLine) void sync();
+  scheduleQueuedSync();
   return cmd;
 }
 
@@ -294,20 +295,38 @@ function spreadsheetImportStatus(report) {
   return report.accepted+' accepted, '+rejected+' rejected'+(pending ? ', '+pending+' pending' : '');
 }
 
+function scheduleQueuedSync(delay=180) {
+  if (queuedSyncTimer !== undefined || !navigator.onLine) return;
+  const counter=versionCounter;
+  queuedSyncTimer=setTimeout(()=>{
+    queuedSyncTimer=undefined;
+    if (counter===versionCounter && saved?.queue.length) void sync();
+  },delay);
+}
+
+function buildSyncBatch(queue) {
+  const batch=[];
+  let size=0;
+  for (const command of queue.slice(0,20)) {
+    const length=JSON.stringify(command).length+1;
+    if (batch.length && size+length>1800000) break;
+    batch.push(command);
+    size+=length;
+  }
+  return batch;
+}
+
+function workspaceBusy(message) {
+  return /^Workspace is busy\. Try again\.$/.test(message);
+}
+
 async function sync(force=false) {
   if (onlineError.includes('Sign in again') || !session || !workspace || !key || !navigator.onLine || syncRunning || writing ||
-    (!force && Date.now() < nextRetry)) return;
+    (Date.now() < nextRetry && (!force || workspaceBusy(onlineError)))) return;
   syncRunning = true;
   const counter = versionCounter;
-  const queued = saved.queue.slice(0,12);
-  const batch = [];
-  let size = 0;
-  for (const cmd of queued) {
-    const length = JSON.stringify(cmd).length;
-    if (batch.length && size+length > 1000000) break;
-    batch.push(cmd);
-    size += length;
-  }
+  const batch=buildSyncBatch(saved.queue);
+  let advanced=false;
   statusView();
   try {
     const result = await api('sync',{companyId:workspace.companyId,revision:saved.base.revision,access:saved.access,commands:batch});
@@ -332,6 +351,7 @@ async function sync(force=false) {
         failures:[...saved.failures,...rejected].slice(-100)});
       actor = result.actor;
       project();
+      advanced=batch.some(command=>results.has(command.id));
     } finally {writing = false;}
     retryDelay = 1000;
     nextRetry = 0;
@@ -365,7 +385,8 @@ async function sync(force=false) {
   } catch (error) {
     if (counter !== versionCounter || !key) return;
     onlineError = errorText(error);
-    nextRetry = Date.now()+retryDelay;
+    const jitter=workspaceBusy(onlineError) ? Math.floor(Math.random()*retryDelay/2) : 0;
+    nextRetry = Date.now()+retryDelay+jitter;
     retryDelay = Math.min(60000,retryDelay*2);
     if (/Sign in again|Workspace access denied/.test(onlineError) && key) {
       if (/Workspace access denied/.test(onlineError) && !writing) {
@@ -388,6 +409,7 @@ async function sync(force=false) {
   } finally {
     syncRunning = false;
     statusView();
+    if (advanced && counter===versionCounter && saved?.queue.length) scheduleQueuedSync(0);
   }
 }
 
@@ -396,8 +418,9 @@ function statusView() {
   const pending = saved.queue.length;
   const offline = !navigator.onLine;
   const reconnect=onlineError.includes('Sign in again');
+  const busy=workspaceBusy(onlineError);
   const status = offline ? 'Offline' : reconnect ? 'Reconnect required' : syncRunning ? 'Syncing' :
-    onlineError ? 'Sync error' : pending ? pending + ' pending' : 'Synced';
+    busy ? 'Retrying sync' : onlineError ? 'Sync error' : pending ? pending + ' pending' : 'Synced';
   const diagnostics = one('[data-sync-diagnostics]');
   if (diagnostics) {
     const values = {Queued:String(pending),Rejected:String(saved.failures.length),
@@ -414,7 +437,7 @@ function statusView() {
   const pill = one('.sync-pill');
   if (pill) {
     pill.textContent=status;
-    pill.dataset.state = !offline && onlineError ? 'error' : offline || pending ? 'pending' : 'ok';
+    pill.dataset.state = !offline && onlineError && !busy ? 'error' : offline || pending || busy ? 'pending' : 'ok';
     pill.title=onlineError || status;
     pill.setAttribute('aria-label',status+' · Sync');
   }
@@ -422,6 +445,7 @@ function statusView() {
   if (banner) {
     const text = offline ? 'Working offline. ' + pending + ' change(s) waiting to sync.' :
       saved.leaseUntil < Date.now() ? 'Offline access needs a fresh license check. Reconnect before editing.' :
+      busy ? (pending ? pending+' change(s) saved on this device. Sync will retry automatically.' : 'Sync will retry automatically.') :
       onlineError ? onlineError+(pending ? ' '+pending+' change(s) still queued.' : '') :
       updateWorker ? 'A new version is available.' : '';
     const nextAction=!offline && onlineError ?
@@ -436,6 +460,8 @@ function scheduleLock() {
   if (!key || !workspace) return;
   if (writing) {lockQueued = true; return;}
   versionCounter++;
+  clearTimeout(queuedSyncTimer);
+  queuedSyncTimer=undefined;
   key = null;
   saved = null;
   workspace = null;
@@ -4039,7 +4065,7 @@ setInterval(()=>{
     lockQueued=false;
     scheduleLock();return;
   }
-  if (!resumeRequested && (saved.queue.length || (!document.hidden && ++syncTick%(route==='staffChat'||modal.open?12:8)===0))) void sync();
+  if (!resumeRequested && ((saved.queue.length && queuedSyncTimer===undefined) || (!saved.queue.length && !document.hidden && ++syncTick%(route==='staffChat'||modal.open?24:16)===0))) void sync();
 },1000);
 if ('serviceWorker' in navigator) {
   const hadController=Boolean(navigator.serviceWorker.controller);
@@ -4144,7 +4170,7 @@ function importMapping(section,header,rows) {
         workspace=projected;
       } finally {writing=false;}
       toast(rows.length+' spreadsheet row(s) saved on this device. Sync pending.');
-      void sync();
+      scheduleQueuedSync(0);
     },{label:'Import '+rows.length+' records'});
 }
 

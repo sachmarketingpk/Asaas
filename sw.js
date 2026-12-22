@@ -1,4 +1,4 @@
-const CACHE = 'crm-shell-v123-compact-dashboard';
+const CACHE = 'crm-shell-v124-batched-sync';
 const SHELL = ['./','./index.html','./style.css','./config.mjs','./app.mjs','./public-chat.mjs','./vault.mjs','./office-voice.mjs','./client-contacts.mjs','./catalog-view.mjs','./staff-chat.mjs','./staff-call.mjs','./movable-bubble.mjs',
   './pdf.mjs','./documents-vendor.mjs','./spreadsheets-vendor.mjs','./scan-vendor.mjs','./core/workspace.mjs','./core/market-survey.mjs','./core/sales.mjs','./core/ledger.mjs','./core/sync.mjs',
   './manifest.webmanifest','./mark.svg','./icon-192.png','./icon-512.png'];
